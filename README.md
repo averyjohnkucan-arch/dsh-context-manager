@@ -1,8 +1,8 @@
 # DSH Context Manager 0.2
 
-For DeepSeek Harness `0.2.2-rc.4` and Node.js 24.9 or newer, open **Plugins → Add plugin** and paste `https://github.com/averyjohnkucan-arch/dsh-context-manager`.
+For DeepSeek Harness `0.2.2-rc.5` and Node.js 24.9 or newer, open **Plugins → Add plugin** and paste `https://github.com/averyjohnkucan-arch/dsh-context-manager`.
 
-Buffer-triggered compaction and verbatim retention for **DSH 0.2.2-rc.4**.
+Buffer-triggered compaction and verbatim retention for **DSH 0.2.2-rc.5**.
 
 ## Two settings
 
@@ -37,9 +37,9 @@ Other adapters can implement `contextManagerCanContinue({model, content, reasoni
 
 ## Runtime integration
 
-The bundle disables native automatic compactors across existing and future agent presets. It supplies a plugin-owned agent loop with one narrowly scoped continuation extension and a token meter subclass that accounts for verbatim-tail projections. **No installed DSH or engine source files are edited.** The loop is vendored from DeepSeek's MIT-licensed 0.2.2-rc.4 release; its license and modification notes are in `vendor/`.
+The bundle disables native automatic compactors across existing and future agent presets. It supplies a plugin-owned agent loop with one narrowly scoped continuation extension and a token meter subclass that accounts for verbatim-tail projections. **No installed DSH or engine source files are edited.** The loop is vendored from DeepSeek's MIT-licensed 0.2.2-rc.5 release; its license and modification notes are in `vendor/`.
 
-This version pins DSH 0.2.2-rc.4 because it relies on that release's lifecycle and persistence contracts. Do not widen the range without testing the next host version.
+This version pins DSH 0.2.2-rc.5 because it relies on that release's lifecycle and persistence contracts. Do not widen the range without testing the next host version.
 
 Install the npm tarball as a DSH bundle and restart DSH. Settings are stored in `$DSH_HOME/dsh-context-manager/settings.json` (normally `~/.dsh/dsh-context-manager/settings.json`). Old v1 settings are backed up to `settings-v1-backup.json` and replaced by the fresh two-setting defaults. Disable or remove the **whole bundle**, then restart, to restore native loop, meter and preset policies. Existing checkpoints remain. Tail projection records are ignorable without the plugin, so removing it restores the full original assistant message for that projected tail; that can increase context usage until the native compactor reduces it.
 
@@ -53,3 +53,9 @@ npm pack
 ```
 
 Tests cover the real current DSH loop, full-capacity retention arithmetic, separate summary calls, text-tail preservation, no-message continuation, repeated-output stopping, summary failure retries, cancellation, provider limits and preset coordination. No credentials are required.
+
+## Restore and handoff
+
+For an exact fresh installation, private-state backup, rollback and future maintenance, follow [HANDOFF.md](HANDOFF.md). Current verification and loop provenance are recorded in [COMPATIBILITY.md](COMPATIBILITY.md). This plugin contains no model weights and downloads no models; model acquisition belongs to your selected provider.
+
+Enable only one context-management bundle. If restoring the instance that selected **Billion Context**, keep that selection and leave this alternative disabled.

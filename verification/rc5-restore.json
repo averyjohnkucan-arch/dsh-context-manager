@@ -1,0 +1,22 @@
+{
+  "harness": "0.2.2-rc.5",
+  "plugin": "0.2.2-rc5.1",
+  "freshPackageInstalled": true,
+  "serverStarted": true,
+  "browserBundleDelivered": true,
+  "settingsRead": true,
+  "settingsWritePersisted": true,
+  "badTokenRejected": true,
+  "conflictingAutomaticCompactors": 0,
+  "pageErrors": [],
+  "liveProfileChanged": false,
+  "verifiedOn": "2026-12-03",
+  "node": "24.22.3",
+  "tests": {
+    "passed": 27,
+    "failed": 0,
+    "skipped": 0
+  },
+  "modelsInvoked": false,
+  "gpuInferenceInvoked": false
+}
