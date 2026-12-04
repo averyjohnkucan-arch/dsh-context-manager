@@ -37,7 +37,7 @@ Other adapters can implement `contextManagerCanContinue({model, content, reasoni
 
 ## Runtime integration
 
-The bundle disables native automatic compactors across existing and future agent presets. It supplies a plugin-owned agent loop with one narrowly scoped continuation extension and a token meter subclass that accounts for verbatim-tail projections. **No installed DSH or engine source files are edited.** The loop is vendored from DeepSeek's MIT-licensed 0.2.2-rc.5 release; its license and modification notes are in `vendor/`.
+Compaction runs in both the web and headless profiles. Its settings panel uses the Harness owner session. The bundle coordinates native compactors across agent presets and supplies a loop based on DeepSeek's MIT-licensed RC5 release. On a supported continuation, the assistant prefix stays last. DSH regenerates runtime, skill and time reminders on the next ordinary step. Real user messages and actionable notices follow normal admission. The token meter applies tail cuts as it replays the journal so subsequent provider usage receipts still describe the projected conversation. The upstream license and exact loop patch are in `vendor/`.
 
 This version pins DSH 0.2.2-rc.5 because it relies on that release's lifecycle and persistence contracts. Do not widen the range without testing the next host version.
 

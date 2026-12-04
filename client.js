@@ -4,9 +4,8 @@ window.__ModuleLoader__.load({id: 'dsh-context-manager', factory(require) {
     function Card() {
       const [draft, setDraft] = React.useState(null), [recent, setRecent] = React.useState([]), [message, setMessage] = React.useState(''), [busy, setBusy] = React.useState(false);
       async function api(action, payload) {
-        const config = window.__DSH_CONTEXT_MANAGER__;
-        if (!config) throw new Error('Reload the page after enabling Context & output.');
-        const response = await fetch(config.path, {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + config.token}, body: JSON.stringify({action, payload})});
+        const response = await fetch('/api/dsh-context-manager/settings', {method: 'POST', credentials: 'same-origin',
+          headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action, payload})});
         const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Could not save settings'); return data.result;
       }
       React.useEffect(() => {let alive = true; api('list').then(data => {if (alive) {setDraft(data.settings); setRecent(data.recent);}}).catch(error => {if (alive) setMessage(error.message);}); return () => {alive = false;};}, []);

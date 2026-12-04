@@ -1,22 +1,51 @@
 {
-  "harness": "0.2.2-rc.5",
-  "plugin": "0.2.2-rc5.1",
-  "freshPackageInstalled": true,
-  "serverStarted": true,
-  "browserBundleDelivered": true,
-  "settingsRead": true,
-  "settingsWritePersisted": true,
-  "badTokenRejected": true,
-  "conflictingAutomaticCompactors": 0,
-  "pageErrors": [],
-  "liveProfileChanged": false,
   "verifiedOn": "2026-12-03",
+  "harness": "0.2.2-rc.5",
+  "plugin": "0.2.2-rc5.2",
   "node": "24.22.3",
   "tests": {
-    "passed": 27,
+    "passed": 29,
     "failed": 0,
     "skipped": 0
   },
-  "modelsInvoked": false,
-  "gpuInferenceInvoked": false
+  "packedProfileInstall": {
+    "profiles": [
+      "web",
+      "headless"
+    ],
+    "cliEnabledWholeBundle": true,
+    "installerExemptions": false
+  },
+  "chat": {
+    "provider": "deterministic text fixture",
+    "capacity": 131072,
+    "retainPercent": 30,
+    "estimatedVerbatimTokens": 39321,
+    "verbatimCharacters": 157249,
+    "summarySawOldPrefix": true,
+    "summarySawTailOnlySentinel": false,
+    "resumedSources": [
+      "system-prompt",
+      "compact-checkpoint",
+      "model"
+    ],
+    "exactTrailingAssistantSuffix": true,
+    "headlessFollowupAfterProcessRestart": true
+  },
+  "usageRegression": {
+    "inputTokens": 56000,
+    "cacheReadTokens": 2000,
+    "outputTokens": 2,
+    "liveAndReplayedTotal": 58002
+  },
+  "web": {
+    "settingsCardSaveReadBack": true,
+    "unauthenticatedHttpStatus": 401,
+    "invalidSettingsHttpStatus": 400,
+    "conflictingAutomaticCompactors": 0,
+    "pageErrors": []
+  },
+  "productionModelInvoked": false,
+  "gpuInferenceInvoked": false,
+  "liveProfileChanged": false
 }

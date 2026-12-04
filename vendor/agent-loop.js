@@ -748,6 +748,7 @@ var ReactLoopAgent = class {
 		phase.turn = turn;
 		let turnEnds = null;
 		let target = "next-turn";
+		let prefixSelection;
 		try {
 			while (true) {
 				signal.throwIfAborted();
@@ -761,6 +762,21 @@ var ReactLoopAgent = class {
 					return false;
 				}
 				try {
+					if (prefixSelection) {
+						const sameRoute = ["provider", "model", "reasoningEffort"].every(key => decision.selection[key] === prefixSelection[key]);
+						prefixSelection = void 0;
+						// Only defer host reminders that DSH recomputes on a normal step.
+						// Real input and actionable notices go through ordinary admission.
+						if (decision.messages.every(message => ["runtime-context", "skill-catalog", "time-context"].includes(message.source.kind))) {
+							const last = this.session.surface.nodes.at(-1);
+							if (!sameRoute || this.inbox.hasPending || last === void 0 || this.session.eventAt(last)?.type !== "assistant/message") {
+								turnEnds = { kind: "max-tokens" };
+								break;
+							}
+							decision.messages = [];
+							decision.contextManagerPrefix = true;
+						}
+					}
 					if (turnEnds && decision.messages.length === 0) break;
 					if (phase.step === 0 && decision.messages.length === 0) {
 						turnEnds = { kind: "completed" };
@@ -807,15 +823,16 @@ var ReactLoopAgent = class {
 					});
 					signal.throwIfAborted();
 				}
-                // Plugin-owned extension: continue the existing turn without an inbox message.
-                // Reset the old max-tokens reason so later tool cycles can finish normally.
-                if (turnEnds?.kind === "max-tokens" && !this.inbox.hasPending &&
-                    await this.dispatch.waterfall("context-manager/continue", {turn, signal}, () => Promise.resolve(false))) {
-                    signal.throwIfAborted();
-                    turnEnds = null;
-                    target = "next-step";
-                    continue;
-                }
+				if (turnEnds?.kind === "max-tokens" && !this.inbox.hasPending &&
+					await this.dispatch.waterfall("context-manager/continue", { turn, signal }, () => Promise.resolve(false))) {
+					signal.throwIfAborted();
+					if (!this.inbox.hasPending) {
+						prefixSelection = decision.selection;
+						turnEnds = null;
+						target = "next-step";
+						continue;
+					}
+				}
 				if (turnEnds && this.inbox.nextStep.length === 0) break;
 				target = "next-step";
 			}
@@ -866,11 +883,11 @@ var ReactLoopAgent = class {
 				...assembleContextFor(this, signal),
 				modelSelection: decision.selection
 			}));
-			const context = this.runtimeContext.project(sections);
+			const context = decision.contextManagerPrefix ? void 0 : this.runtimeContext.project(sections);
 			signal.throwIfAborted();
 			const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true;
 			const commits = this.systemPrompt.project(renderedPrompt, {
-				inHistory: preparedCall?.systemPromptUpdate === "in-history",
+				inHistory: !decision.contextManagerPrefix && preparedCall?.systemPromptUpdate === "in-history",
 				startsSeries: startsRequestSeries || this.requestSurfaceGeneration !== this.session.surface.contentGeneration || preparedCall?.toolUpdate === void 0 && this.toolsChanged(assembly.tools)
 			});
 			for (const { message, intent } of commits) this.session.append("system/message", {

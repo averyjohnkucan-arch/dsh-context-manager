@@ -1,32 +1,18 @@
 # Harness compatibility
 
-Release **0.2.2-rc5.1** targets **DeepSeek Harness 0.2.2-rc.5** and **Node.js 24.9 or newer**. The stable npm `latest` tag resolved to RC5 during verification on December 3, 2026. The alpha channel is outside this release's tested scope.
+Context Manager **0.2.2-rc5.2** targets **DeepSeek Harness 0.2.2-rc.5** and Node.js **24.9 or newer**. RC5 was npm’s `latest` release on December 3, 2026. The plugin pins all host-facing DSH packages to this version.
 
-All `@deepseek-ai/dsh-*` dependencies are pinned to RC5. Do not widen these pins without repeating the integration and clean-profile tests: this plugin replaces the agent loop and token meter and coordinates native compactors across agent presets.
+## Integration points to verify when updating
 
-## Loop provenance
+- The RC5 upstream `@deepseek-ai/dsh-agent-loop/lib/index.js` has SHA-256 `f09f60814d4e96a880f41b9fc3832f33c56a28f954f48810d8439ce83ad6ffa8`. The fidelity test applies [the continuation patch](vendor/continuation.patch) to that package and compares every byte with the vendored loop.
+- The loop asks a verified adapter about continuing a truncated reply in the same turn. It defers regenerated runtime, skill and time reminders on that prefix request. New user input, route changes, cancellation and actionable notices keep their normal precedence.
+- RC5 takes a snapshot of priced messages when a new assistant receipt arrives. The meter handles a verbatim-tail record at its journal position inside `_foldEvent`. A regression test checks both the live and replayed receipts against a known 58,002-token total.
+- RC5’s authenticated, owner-only connection route serves the settings card. The compactor can activate in a headless profile with no web server.
 
-The RC4 and RC5 upstream `@deepseek-ai/dsh-agent-loop/lib/index.js` files are byte-for-byte identical, with SHA-256 `f09f60814d4e96a880f41b9fc3832f33c56a28f954f48810d8439ce83ad6ffa8`. The vendored implementation therefore needs no algorithm change for RC5. Its only difference is the documented `context-manager/continue` waterfall at the generation boundary.
+## Tests
 
-An automated test removes that exact extension and compares the remaining file with the installed RC5 implementation. Another test verifies the package's host dependency pins and bundle entry points.
+The 29 regression tests exercise the runtime, tool executor, projections, compaction retries, output budgets, unsupported continuation and cancellation. A separate CI step installs the packed release into a fresh headless profile, runs a deterministic cutoff through the ordinary DSH entry point, checks the assistant suffix on the resumed call, and sends new input after restarting the process.
 
-## Validation
+The December 3 web check also exercised the stock Harness browser chat and the settings card in an isolated profile. The fixture used a 131,072-token window. A 30% tail cost **39,321 estimated tokens** under the RC5 meter. The summary received the old-text sentinel and excluded the tail-only sentinel. The next provider call contained the system prompt, checkpoint and exact retained assistant text, in that order. [Recorded results](verification/rc5-restore.json)
 
-The regression suite uses real RC5 Cordis services, session projection, token meter, agent runtime, tool executor and agent loop with deterministic adapters. It covers:
-
-- Capacity-based verbatim retention, oversized text-tail projection and persistence restoration.
-- Separate auxiliary summary requests, retries and fit constraints.
-- Remaining-context output allowance and cloud provider ceilings.
-- Message-free text continuation where supported, repeated-output detection and safe pauses where unsupported.
-- Cancellation, tool groups, model switches and native preset-compactor coordination.
-- Authenticated settings, persistence, migration and endpoint validation.
-
-The clean-profile procedure and release artifacts are recorded in [HANDOFF.md](HANDOFF.md). The machine's active profile uses Billion Context and was not changed for this verification. This component is an alternative context manager, not an additional layer to enable alongside Billion Context.
-
-December 3 verification: **27 tests passed, zero skipped**, syntax checks passed, and a fresh isolated RC5 web profile installed and started the packed plugin without a version exemption. The browser received the plugin bundle, read and saved settings, and received HTTP 401 for an invalid plugin token. The plugin reported zero conflicting automatic compactors and the browser reported no uncaught page errors. The test changed settings only in its isolated DSH home.
-
-## Limits
-
-No real model, GPU inference, paid cloud call or hidden-reasoning continuation was exercised. Deterministic lifecycle tests establish the plugin's Harness integration; they do not establish every provider's tokenizer accuracy or assistant-prefill behavior. The provider-specific continuation restrictions in the README still apply.
-
-Existing `0.2.2-rc4.2` installations remain RC4-pinned. Updating this repository does not replace an installed package automatically. Install the RC5 release on RC5, preserve private settings and session backups, and enable only one context-management bundle.
+These tests exercised a deterministic text adapter. Hardware inference, vendor-specific tokenizers and recovery of hidden reasoning state require provider-specific verification. See the [restore handoff](HANDOFF.md) for installation, private backups and rollback.

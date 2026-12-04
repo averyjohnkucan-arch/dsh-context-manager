@@ -1,14 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 test('vendored loop differs from the pinned current Harness only by the continuation extension', async () => {
   const upstream = await readFile(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-agent-loop')), 'utf8');
   const vendored = await readFile(new URL('../vendor/agent-loop.js', import.meta.url), 'utf8');
-  const extension = /                \/\/ Plugin-owned extension: continue the existing turn without an inbox message\.\n                \/\/ Reset the old max-tokens reason so later tool cycles can finish normally\.\n                if \(turnEnds\?\.kind === "max-tokens" && !this\.inbox\.hasPending &&\n                    await this\.dispatch\.waterfall\("context-manager\/continue", \{turn, signal\}, \(\) => Promise\.resolve\(false\)\)\) \{\n                    signal\.throwIfAborted\(\);\n                    turnEnds = null;\n                    target = "next-step";\n                    continue;\n                \}\n/g;
-  assert.equal([...vendored.matchAll(extension)].length, 1);
-  assert.equal(vendored.replace(extension, ''), upstream);
+  const folder = await mkdtemp(join(tmpdir(), 'dsh-loop-'));
+  try {
+    await writeFile(join(folder, 'agent-loop.js'), upstream);
+    const patch = fileURLToPath(new URL('../vendor/continuation.patch', import.meta.url));
+    execFileSync('git', ['apply', '--no-index', patch], {cwd: folder});
+    assert.equal(await readFile(join(folder, 'agent-loop.js'), 'utf8'), vendored);
+  } finally {
+    await rm(folder, {recursive: true, force: true});
+  }
 });
 
 test('all host-facing dependencies and the bundle target one tested Harness release', async () => {

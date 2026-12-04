@@ -295,3 +295,57 @@ test('on a reported overflow the plugin can release space with a reduced reserve
   assert.ok(f.calls.at(-1).messages.some(m => m.toolCallId === 'read-1-0'));
   assert.ok(f.calls.at(-1).messages.some(m => m.toolCallId === 'read-1-1'));
 });
+
+test('provider usage after a verbatim split survives a new receipt and journal replay', async t => {
+  let main = 0;
+  const f = await fixture(t, {generate(request) {
+    if (request.purpose) return response('Saved checkpoint.');
+    if (++main === 1) return response('old'.repeat(167000) + 'recent', 'max-tokens');
+    return (function* () {
+      yield {type: 'usage', usage: {inputTokens: 56000, cacheReadTokens: 2000, outputTokens: 2}};
+      yield* response('OK');
+    })();
+  }});
+  await f.send('Begin');
+  assert.deepEqual(f.errors, []);
+  assert.equal(main, 2);
+  const replay = Session.create('fresh-meter', JSON.parse(JSON.stringify(f.events())), undefined, undefined, f.ctx.sessions.messageProjections);
+  for (const session of [f.agent.session, replay]) {
+    const measurement = f.ctx.tokenMeter.measure(session);
+    assert.equal(measurement.baseline.kind, 'usage');
+    assert.equal(measurement.totalTokens, 58002);
+    const tail = session.deriveMessages().find(m => m.role === 'assistant' && m.content[0].text.endsWith('recent'));
+    assert.ok(tail);
+    assert.ok(measurement.nodes.some(node => node.tokens === f.ctx.tokenMeter.estimateMessage(tail)));
+  }
+});
+
+test('stock runtime reminders cannot follow a continued assistant prefix; new user input is admitted normally', async t => {
+  let main = 0;
+  const long = 'ONLY_IN_OLD_PREFIX' + 'abc'.repeat(167000) + 'ONLY_IN_RETAINED_SUFFIX';
+  const f = await fixture(t, {setup({ctx}) {
+    ctx.on('agent/pre-step', async (_payload, next) => {
+      const decision = await next();
+      if (decision.kind !== 'enter') return decision;
+      return {...decision, messages: [...decision.messages, createUserMessage({
+        source: {kind: 'skill-catalog'}, content: [{type: 'text', text: 'Stock skill reminder'}],
+      })]};
+    });
+  }, generate(request) {
+    if (request.purpose) return response('Saved checkpoint.');
+    return ++main === 1 ? response(long, 'max-tokens') : response('OK');
+  }});
+  await f.send('Start');
+  assert.deepEqual(f.errors, []);
+  const [, summary, resumed] = f.calls;
+  assert.ok(summary.purpose);
+  assert.ok(JSON.stringify(summary.messages).includes('ONLY_IN_OLD_PREFIX'));
+  assert.ok(!JSON.stringify(summary.messages).includes('ONLY_IN_RETAINED_SUFFIX'));
+  assert.equal(resumed.messages.at(-1).role, 'assistant');
+  assert.ok(long.endsWith(resumed.messages.at(-1).content[0].text));
+  assert.equal(f.events().filter(e => e.type === 'user/message' && e.data.source.kind === 'skill-catalog').length, 1);
+  await f.send('Follow-up from the user');
+  assert.deepEqual(f.errors, []);
+  assert.equal(f.calls.at(-1).messages.at(-1).source.kind, 'skill-catalog');
+  assert.ok(f.calls.at(-1).messages.some(m => m.content.some(b => b.text === 'Follow-up from the user')));
+});

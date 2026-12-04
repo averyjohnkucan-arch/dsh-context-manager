@@ -5,14 +5,14 @@ This repository is **dsh-context-manager**, the standalone two-setting compactio
 ## Release to restore
 
 - Repository: <https://github.com/averyjohnkucan-arch/dsh-context-manager>.
-- Plugin release: **0.2.2-rc5.1**, tag `v0.2.2-rc5.1`.
+- Plugin release: **0.2.2-rc5.2**, tag `v0.2.2-rc5.2`.
 - Harness: **0.2.2-rc.5**, Node.js **24.9+**.
-- Artifact: `dsh-context-manager-0.2.2-rc5.1.tgz`, accompanied by a SHA-256 file.
+- Artifact: `dsh-context-manager-0.2.2-rc5.2.tgz`, accompanied by a SHA-256 file.
 - No model weights, engine runtime, Python environment, API keys or GPU libraries belong to this plugin. It uses the selected DSH model adapter for chat and summary requests. Model downloads belong to the provider's restore procedure.
 
 ## Fresh installation
 
-Install the pinned Harness and choose one context manager for the fresh profile:
+Choose the context manager first. If this profile already uses Billion Context or another replacement loop, disable that bundle before adding this one. Install the pinned Harness using
 
 ```sh
 npm install -g @deepseek-ai/dsh@0.2.2-rc.5
@@ -22,13 +22,11 @@ dsh --version
 Download the tarball and checksum from the release page, then run in that download directory:
 
 ```sh
-sha256sum -c dsh-context-manager-0.2.2-rc5.1.tgz.sha256
-dsh plugin --profile web add ./dsh-context-manager-0.2.2-rc5.1.tgz
+sha256sum -c dsh-context-manager-0.2.2-rc5.2.tgz.sha256
+dsh plugin --profile web add ./dsh-context-manager-0.2.2-rc5.2.tgz
 ```
 
-That CLI command installs the package. Enable the **whole bundle** in DSH's plugin manager and restart only when no task is running. You can instead paste the repository URL into **Plugins → Add plugin**; the release tarball is the reproducible option when the default branch has moved.
-
-Before enabling, disable Billion Context or another replacement compactor/loop bundle. This package's `cordis.patch.yml` disables the native automatic compactor, agent loop and meter, then inserts the matching plugin-owned loop, meter and settings plugin. Do not enable only the settings entry, omit its companion entries, or combine the bundle with another loop replacement.
+The CLI adds the package and enables its whole bundle in the selected profile. Start the profile, or restart it when idle. Use `--profile headless` to apply the same policy to a command-line profile. The bundle supplies its own loop, meter and compactor. Keep those entries together.
 
 The **Settings → Models → Context & output** panel should appear. Fresh defaults are output buffer **32,768 tokens** and verbatim retention **30% of the declared total model capacity**. Check that the selected model declares a valid context window and that retention plus buffer leaves room for a checkpoint.
 
@@ -51,21 +49,20 @@ Copy a saved settings file into the fresh DSH home before enabling this bundle. 
 
 ## Verification before publication
 
-The RC5 release is checked with a clean dependency install, the full regression suite, JavaScript syntax checks, a packed archive and a fresh isolated RC5 web profile. The original active profile, its context-manager selection and running inference are left untouched. Tests use deterministic adapters and local HTTP; no paid call or GPU model is needed.
-
-The December 3 run passed all **27 tests** with no skips. The isolated web test confirmed the package loaded without a version exemption, its browser bundle was delivered, settings persisted through the real HTTP route, invalid authorization was rejected, and no conflicting automatic compactor or uncaught browser error remained. Machine-readable results are in `verification/rc5-restore.json`.
+The December 3 recheck used newly installed RC5 web and headless profiles, a browser session, and a deterministic text provider. With a 131,072-token window and 30% retention, each profile sent only the older prefix to the summary call, then resumed with the identical 157,249-character assistant suffix as its last message. The headless session also accepted a new user message after a process restart. The regression suite checked provider usage after a tail split and a journal replay. The results are recorded in [the restore verification](verification/rc5-restore.json).
 
 ```sh
 git clone https://github.com/averyjohnkucan-arch/dsh-context-manager.git
 cd dsh-context-manager
-git checkout v0.2.2-rc5.1
+git checkout v0.2.2-rc5.2
 npm ci --ignore-scripts
 npm test
 npm run check
 npm pack --ignore-scripts
+node scripts/profile-smoke.mjs "$(command -v dsh)" ./dsh-context-manager-0.2.2-rc5.2.tgz
 ```
 
-For a new Harness release, compare its upstream loop, rebase the one documented hook if needed, update **every** DSH version pin and loop provenance note, and repeat these checks on the new host. Do not use an installer version exemption as compatibility evidence.
+For a new Harness release, compare its upstream loop with `vendor/continuation.patch`, check the meter’s `_foldEvent` hook, update every DSH version pin, and repeat the packaged-profile checks on that host. Do not use an installer version exemption as compatibility evidence.
 
 ## Known boundaries and rollback
 

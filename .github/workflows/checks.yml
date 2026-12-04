@@ -15,3 +15,7 @@ jobs:
       - run: npm test
       - run: npm run check
       - run: npm pack
+      - name: Exercise the installed bundle in a fresh RC5 profile
+        run: |
+          npm install --prefix "$RUNNER_TEMP/context-harness" --no-audit --no-fund @deepseek-ai/dsh@0.2.2-rc.5
+          node scripts/profile-smoke.mjs "$RUNNER_TEMP/context-harness/node_modules/.bin/dsh" ./dsh-context-manager-*.tgz

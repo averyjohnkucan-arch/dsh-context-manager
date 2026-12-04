@@ -1,11 +1,10 @@
-agent-loop.js is the bundled implementation of @deepseek-ai/dsh-agent-loop
-0.2.2-rc.5, under the adjacent upstream MIT LICENSE.
+agent-loop.js derives from @deepseek-ai/dsh-agent-loop 0.2.2-rc.5. The
+adjacent upstream MIT LICENSE applies. continuation.patch contains the complete
+difference and can be applied to the upstream agent-loop.js using git apply.
 
-Modification: one context-manager/continue waterfall at the generation boundary
-allows another next-step request without adding an inbox/user message. It resets
-the old max-tokens end reason. All ordinary DSH lifecycle, persistence, routing,
-tool dispatch and cancellation handling is preserved.
+The context-manager/continue waterfall permits a same-turn text continuation.
+The prefix step keeps the retained assistant text last, deferring regenerated
+runtime, skill and time reminders. Ordinary steps use the upstream lifecycle.
 
-Source repository: https://github.com/deepseek-ai/deepseek-harness
-Package: packages/core/agent-loop
-The exact installed package version is pinned in the plugin's peers and tests.
+Source repository https://github.com/deepseek-ai/deepseek-harness
+Package packages/core/agent-loop
