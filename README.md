@@ -1,61 +1,59 @@
-# DSH Context Manager 0.2
+# dsh-context-manager (v2.0.0)
 
-For DeepSeek Harness `0.2.2-rc.5` and Node.js 24.9 or newer, open **Plugins → Add plugin** and paste `https://github.com/averyjohnkucan-arch/dsh-context-manager`.
+Headroom-based, two-step prune-then-compact plugin with protected verbatim tail and concurrency-aware speculative pre-compaction for **DeepSeek Harness (`0.2.2-rc.4`+)**.
 
-Buffer-triggered compaction and verbatim retention for **DSH 0.2.2-rc.5**.
+## How it works
 
-## Two settings
+### 1. Headroom-based triggers (scales from 64k to 4M+ context windows)
+Instead of naive fixed percentage triggers (which starve small windows and waste hundreds of thousands of tokens on 1M–4M windows), compaction triggers based on **remaining tokens before `contextWindow`**:
 
-Open **Settings → Models → Context & output**.
+| Window | Default hard headroom (`65,536`) | Hard trigger | Speculative trigger (`131,072`) |
+|---:|---:|---:|---:|
+| 128k | 44.8k (clamped ≤35%) | 83.2k (65.0%) | 57.6k (45.0%) |
+| 262k | 65.5k | 196.6k (75.0%) | 131.1k (50.0%) |
+| 500k | 65.5k | 434.5k (86.9%) | 368.9k (73.8%) |
+| 1M | 65.5k | 983.0k (93.8%) | 917.5k (87.5%) |
+| 4M | 65.5k | 4.13M (98.4%) | 4.06M (96.9%) |
 
-| Setting | Default | Meaning |
-|---|---:|---|
-| Output buffer | 32,768 tokens | Compact at a generation boundary when less than this much context remains. Not a response-length cap. |
-| Keep verbatim | 30% | Minimum recent tail, calculated from the model's total capacity. 30% of 1,000,000 keeps 300,000 tokens. |
+Models declaring `maxTokens === contextWindow` (e.g., Basalt local profiles, Flint, SubQ, Kimi) are handled cleanly without zeroing out the message budget.
 
-The response allowance is estimated remaining context minus one token. No fixed summary reserve is subtracted from ordinary output. Cloud providers retain their declared output ceilings. A physical context window and provider output ceiling still apply; this plugin cannot make a single request unlimited. DSH's meter is an estimate, so “minus one” is a request-budget rule, not a promise of exact tokenizer agreement.
+### 2. Protected 40% verbatim tail + Two-step prune-then-compact
+At hard compaction time, the active conversation is partitioned (keeping the system prompt at index 0 untouched and aligning every edge to balanced tool-call/result pairs):
 
-The buffer is checked after naturally finished responses, at output-limit stops, and before new requests (including tool cycles, new inputs and model switches). Natural completion remains complete; after compaction the chat waits for its next input. Interrupted output can continue within the same turn without a synthetic user or “Continue” message, subject to the engine limitations below. User cancellation or pending input prevents automatic continuation.
+1. **Protected Verbatim Tail (newest `40%`):** Never pruned, never summarized.
+2. **Step 1 — Dry-Run Tool-Result Prune Fast Path (0 LLM calls):**
+   Dry-runs middle-pruning of oversized `tool/result` outputs (`> 8,192` chars → `4,096` head + marker + `1,024` tail) **only inside the older region**.
+   - If pruning cuts the older region by **≥50%** and drops total tokens below the hard trigger, commits those prunes only and stops (**zero LLM calls**).
+3. **Step 2 — Escalation (Oldest-Half Summary + Newer-Half Prune):**
+   When pruning alone is not enough, splits the older region at its balanced midpoint:
+   - Summarizes the **oldest half FIRST** (while the conversation prefix KV cache is still hot — or commits a ready speculative summary!) into one `<compacted-summary>` checkpoint.
+   - Immediately prunes oversized tool outputs in the **newer half** of the older region.
+   - Leaves the **newest 40% verbatim tail** completely untouched.
 
-## Verbatim tail and separate summary
+### 3. Concurrency-aware speculative pre-compaction & local KV pre-warming
+When remaining tokens drop below `speculativeHeadroomTokens` (and Step 1 pruning alone will not suffice):
+- **Cloud APIs & multi-slot local Basalt profiles (`maxRunning >= 2`):** Runs background summarization of the oldest immutable half concurrently (forwarding `reasoningEffort` so Qwen4 steering pool keys stay aligned). On multi-slot local models (`prewarmLocalKv: true`), optionally sends a best-effort `maxTokens: 1` pre-warm on the simulated post-commit prefix so Basalt caches it in RAM/NVMe.
+- **Single-slot (`1x`) local models:** Never blocks an active foreground turn; runs **only during idle time between turns** and aborts immediately if a new turn starts before the hard trigger.
+- Never writes `compaction/start` during speculation; commits atomically via `selected-span` stability verification when hard compaction (or `/compact`) triggers.
 
-The plugin keeps the recent tail outside the auxiliary summarization request. It sends the older selected region plus system instructions, relevant tool declarations, and a summarization instruction separately. The active context becomes system instructions, an older-history checkpoint, and the unchanged recent tail. Tool boundaries can increase the retained amount beyond the requested minimum.
+## Install
 
-A single huge text-only response is handled by keeping its exact suffix. The original full response and stream remain in the archive, with no duplicate assistant message added to the transcript. An ignorable plugin record projects the suffix into model-visible history. Opaque reasoning blocks, tool calls and other structured blocks are not sliced. If there is no safe range that preserves the requested tail, the operation stops rather than silently discarding it.
-
-The output buffer is an early trigger. If a request still fits and a whole tool-call group prevents restoring the buffer, the plugin keeps that history and uses the remaining space for the next reply. A checkpoint that is the only eligible older message can also wait until more history becomes eligible. At a physical limit or provider-reported overflow, the plugin attempts a shrinking checkpoint and can use a smaller reserve when the retained tail requires it.
-
-Summary output must fit its separate request and leave room for checkpoint framing and the verbatim tail. Truncated, empty or oversized summaries get up to three attempts. Each retry asks for a shorter checkpoint and keeps the full safe generation allowance. If all attempts fail under ordinary pressure, the next request can proceed while it fits and the same eligible range is retried when its allowance improves. Provider errors and cancellations propagate. Native compaction records retain the original conversation and its provenance.
-
-## Continuation support — read before installing
-
-The replacement can continue a trailing assistant **text** prefix on NInfer without adding a user message when its server was launched with `--assistant-prefill` and the request's thinking mode is Off. It checks the saved profile and selected effort before resuming. It does not change your engine profiles or thinking defaults. The real DSH agent loop is tested with a deterministic adapter. GPU inference is not exercised by the regression suite.
-
-**Interrupted thinking is not universally supported.** The NInfer server's current assistant-prefill implementation explicitly rejects reasoning-bearing final assistant messages. On NInfer reasoning cutoffs, and on adapters without a verified prefix-continuation contract, the plugin preserves the partial response and pauses. It reports the reason in Context & output. It never inserts a hidden continuation prompt or claims the old hidden model state survived compaction.
-
-Other adapters can implement `contextManagerCanContinue({model, content, reasoningEffort})` and return `true` once their message-free prefix behavior is implemented and verified. Unverified cloud, Strata and Dory routes are not silently treated as supported. Their ordinary compaction and retention work, but automatic cutoff continuation pauses.
-
-## Runtime integration
-
-Compaction runs in both the web and headless profiles. Its settings panel uses the Harness owner session. The bundle coordinates native compactors across agent presets and supplies a loop based on DeepSeek's MIT-licensed RC5 release. On a supported continuation, the assistant prefix stays last. DSH regenerates runtime, skill and time reminders on the next ordinary step. Real user messages and actionable notices follow normal admission. The token meter applies tail cuts as it replays the journal so subsequent provider usage receipts still describe the projected conversation. The upstream license and exact loop patch are in `vendor/`.
-
-This version pins DSH 0.2.2-rc.5 because it relies on that release's lifecycle and persistence contracts. Do not widen the range without testing the next host version.
-
-Install the npm tarball as a DSH bundle and restart DSH. Settings are stored in `$DSH_HOME/dsh-context-manager/settings.json` (normally `~/.dsh/dsh-context-manager/settings.json`). Old v1 settings are backed up to `settings-v1-backup.json` and replaced by the fresh two-setting defaults. Disable or remove the **whole bundle**, then restart, to restore native loop, meter and preset policies. Existing checkpoints remain. Tail projection records are ignorable without the plugin, so removing it restores the full original assistant message for that projected tail; that can increase context usage until the native compactor reduces it.
-
-## Development
+In DeepSeek Harness (`0.2.2-rc.4`+):
 
 ```sh
-npm install --ignore-scripts
-npm test
-npm run check
-npm pack
+dsh plugin --profile web add github:averyjohnkucan-arch/dsh-context-manager
 ```
 
-Tests cover the real current DSH loop, full-capacity retention arithmetic, separate summary calls, text-tail preservation, no-message continuation, repeated-output stopping, summary failure retries, cancellation, provider limits and preset coordination. No credentials are required.
+Or in **Plugins → Add plugin**, paste:
 
-## Restore and handoff
+```
+https://github.com/averyjohnkucan-arch/dsh-context-manager
+```
 
-For an exact fresh installation, private-state backup, rollback and future maintenance, follow [HANDOFF.md](HANDOFF.md). Current verification and loop provenance are recorded in [COMPATIBILITY.md](COMPATIBILITY.md). This plugin contains no model weights and downloads no models; model acquisition belongs to your selected provider.
+Settings are available in **Settings → Models → Headroom Compaction** and stored at `$DSH_HOME/dsh-context-manager/settings.json`.
 
-Enable only one context-management bundle. If restoring the instance that selected **Billion Context**, keep that selection and leave this alternative disabled.
+## Testing
+
+```sh
+npm test
+```
