@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-manager",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "Headroom-based two-step prune-then-compact engine with protected verbatim tail and speculative pre-compaction for DeepSeek Harness.",
   "license": "MIT",

@@ -119,6 +119,7 @@ export async function apply(ctx, config = {}) {
       settings: engine.settings,
       integration: integration.status(),
       speculative: engine.speculative.snapshot(),
+      pruneTracking: engine.speculative.trackingSnapshot(),
       recent: engine.recentEvents(),
     };
   };

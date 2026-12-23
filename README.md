@@ -1,6 +1,6 @@
-# dsh-context-manager (v2.0.0)
+# dsh-context-manager (v2.1.0)
 
-Headroom-based, two-step prune-then-compact plugin with protected verbatim tail and concurrency-aware speculative pre-compaction for **DeepSeek Harness (`0.2.2-rc.4`+)**.
+Headroom-based, two-step prune-then-compact plugin with protected verbatim tail and projected-at-full concurrency-aware speculative pre-compaction for **DeepSeek Harness (`0.2.2-rc.4`+)**.
 
 ## How it works
 

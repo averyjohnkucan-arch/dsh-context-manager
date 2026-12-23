@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   SurfaceChangedError,
   assertSelectedSpanStable,
+  olderSeqsAfter,
   partitionSurface,
+  projectPartitionAtFull,
 } from '../lib/planner.js';
 
 function makeSessionWithNodes(specs) {
@@ -126,5 +128,57 @@ describe('planner: surface partitioning & balanced midpoint split', () => {
       () => assertSelectedSpanStable(session, meter, snap, pairing),
       SurfaceChangedError,
     );
+  });
+
+  it('projectPartitionAtFull computes full-target budgets, projectedOlder, and projectedOldestHalf', () => {
+    // 10 nodes x 10k = 100k non-system now; compactTrigger = 150k, system = 0 -> olderBudgetAtFull = 90k, oldestHalfBudget = 45k
+    const specs = [
+      { type: 'system/message', tokens: 0 },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        type: i % 2 === 0 ? 'user/message' : 'assistant/message',
+        tokens: 10000,
+      })),
+    ];
+    const { session, measurement, pairing } = makeSessionWithNodes(specs);
+    const proj = projectPartitionAtFull(session, measurement, 150000, 0.4, pairing);
+    assert.ok(proj);
+    assert.equal(proj.olderBudgetAtFull, 90000);
+    assert.equal(proj.oldestHalfBudgetAtFull, 45000);
+    assert.equal(proj.olderRegionPopulated, true);
+    // projectedOlder = seqs 1..9 (90k tokens), projectedOldestHalf = seqs 1..5 (50k, tie-breaks >= 45k over 40k)
+    assert.deepEqual(proj.projectedOlder.seqs, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(proj.projectedOldestHalf.seqs, [1, 2, 3, 4, 5]);
+    assert.deepEqual(proj.projectedNewerHalf.seqs, [6, 7, 8, 9]);
+  });
+
+  it('projectPartitionAtFull sets olderRegionPopulated=false and preserves live tail when short', () => {
+    const specs = [
+      { type: 'system/message', tokens: 500 },
+      { type: 'user/message', tokens: 10000 },
+      { type: 'assistant/message', tokens: 10000 },
+      { type: 'user/message', tokens: 10000 },
+    ];
+    const { session, measurement, pairing } = makeSessionWithNodes(specs);
+    const proj = projectPartitionAtFull(session, measurement, 100500, 0.4, pairing);
+    assert.equal(proj.olderRegionPopulated, false);
+    assert.equal(proj.olderBudgetAtFull, 60000);
+    // Never consumes the final live node (seq 3).
+    assert.deepEqual(proj.projectedOlder.seqs, [1, 2]);
+  });
+
+  it('olderSeqsAfter slices strictly after afterSeq through olderEndSeq inclusive', () => {
+    const specs = [
+      { type: 'system/message', tokens: 100 },
+      { type: 'user/message', tokens: 100 },
+      { type: 'assistant/message', tokens: 100 },
+      { type: 'tool/result', tokens: 100 },
+      { type: 'user/message', tokens: 100 },
+      { type: 'assistant/message', tokens: 100 },
+    ];
+    const { session } = makeSessionWithNodes(specs);
+    assert.deepEqual(olderSeqsAfter(session, 2, 4), [3, 4]);
+    assert.deepEqual(olderSeqsAfter(session, 4, 4), []);
+    assert.deepEqual(olderSeqsAfter(session, 5, 4), []);
+    assert.deepEqual(olderSeqsAfter(session, 99, 4), []);
   });
 });

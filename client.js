@@ -200,6 +200,20 @@ window.__ModuleLoader__.load({
                   `(conflicts: ${status.integration.conflictingAutomaticCompactors}, ` +
                   `speculative drafts: ${status.speculative?.length || 0})`,
               ),
+            status?.pruneTracking?.length > 0 &&
+              h(
+                'div',
+                { style: { display: 'grid', gap: 4 } },
+                ...status.pruneTracking.slice(-3).map((t) =>
+                  h(
+                    'small',
+                    { key: t.sessionId + ':' + t.updatedAt, style: { opacity: 0.78 } },
+                    `[prune-track] ${Math.round(t.projectedPruneRatio * 100)}% prunable at full ` +
+                      `(${t.prunableTokens}/${t.olderBudgetAtFull} tok) — ` +
+                      `${t.pruneWillSuffice ? 'prune-only sufficient' : 'summary needed at trigger'}`,
+                  ),
+                ),
+              ),
             status?.recent?.length > 0 &&
               h(
                 'div',

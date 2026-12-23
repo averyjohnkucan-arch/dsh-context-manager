@@ -497,3 +497,175 @@ describe('engine: compactNow (/compact), model-switch, and context-overflow reco
     assert.deepEqual(action, { kind: 'retry' });
   });
 });
+
+describe('engine: v2.1.0 projected-at-full prune tracking (Option A)', () => {
+  it('1. Lookahead prune-sufficient stays silent (0 LLM calls) when aging tool pushes projectedPruneRatio >= 50%', async () => {
+    // contextWindow=200k -> speculativeAt=90k, compactAt=134,464, olderBudgetAtFull=~80,616
+    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
+      contextWindow: 200000,
+    });
+    session.append('turn/start', { turn: 1 });
+    appendSystem(session, 400);
+
+    // First 35k is non-prunable prose (so currentOlder at ~60% of 100k = 60k would see <50% prunable if tool sits past 60k).
+    appendUser(session, 70000); // 17.5k prose
+    appendAssistant(session, 70000); // 17.5k prose
+    // Next 45k is a massive prunable tool output (180k chars -> saves ~43.7k tokens > 50% of 80.6k olderBudgetAtFull!).
+    appendTool(session, 180000, 'aging-big-tool'); // ~45k
+    // Plus 20k recent prose -> total ~100k (inside speculativeWindow [90k..134k]).
+    appendUser(session, 80000); // 20k
+
+    const total = tokenMeter.measure(session).totalTokens;
+    assert.ok(total >= 90000 && total < 134464, `total=${total}`);
+
+    await ctx.emitPreStep(agent);
+    const track = engine.speculative.getTracking(session.id);
+    assert.ok(track);
+    assert.equal(track.pruneWillSuffice, true);
+    assert.ok(track.projectedPruneRatio >= 0.5);
+    assert.equal(engine.speculative.get(session.id), undefined);
+    assert.equal(streamCalls.length, 0);
+  });
+
+  it('2. Lookahead ratio drop summarizes "if full" projectedOldestHalf (larger than currentOlder half)', async () => {
+    // contextWindow=200k -> speculativeAt=90k, compactAt=134,464, olderBudgetAtFull=~80,616, oldestHalfBudgetAtFull=~40,308
+    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
+      contextWindow: 200000,
+    });
+    session.append('turn/start', { turn: 1 });
+    appendSystem(session, 400);
+
+    // Start with a 35k prunable tool (saves ~33.7k), then 45k of non-prunable prose, then 20k recent prose -> total ~100k.
+    // In currentOlder (~60k), 33.7k/60k = 56% >= 50%!
+    // In projectedOlderAtFull (~80.6k), 33.7k/80.6k = 41.8% < 50%!
+    const t0 = appendTool(session, 140000, 'old-tool'); // ~35k
+    const p1 = appendUser(session, 60000); // 15k
+    const p2 = appendAssistant(session, 60000); // 15k
+    const p3 = appendUser(session, 60000); // 15k
+    appendAssistant(session, 80000); // 20k
+
+    const total = tokenMeter.measure(session).totalTokens;
+    assert.ok(total >= 90000 && total < 134464, `total=${total}`);
+
+    await ctx.emitPreStep(agent);
+    const track = engine.speculative.getTracking(session.id);
+    assert.ok(track);
+    assert.equal(track.pruneWillSuffice, false);
+    assert.ok(track.projectedPruneRatio < 0.5);
+
+    const job = engine.speculative.get(session.id);
+    assert.ok(job, 'speculative job should have fired');
+    // projectedOldestHalf targets ~40.3k -> includes [t0] (35k) or [t0, p1] (50k), NOT just a tiny currentOlder half.
+    assert.ok(job.shadowedSeqs.includes(t0.seq));
+    assert.ok(job.shadowedRouteTokenCount >= 35000);
+    await job.promise;
+    assert.equal(job.status, 'ready');
+    assert.ok(streamCalls.length >= 1);
+    void p1;
+    void p2;
+    void p3;
+  });
+
+  it('3. Below speculativeTriggerTokens stays silent (Option A) while continuously updating tracking', async () => {
+    // 1M window -> speculativeAt = 917,504, compactAt = 983,040. Fill to ~600k (60%) pure prose!
+    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
+      contextWindow: 1048576,
+    });
+    session.append('turn/start', { turn: 1 });
+    appendSystem(session, 400);
+    for (let i = 0; i < 6; i += 1) {
+      appendUser(session, 200000); // 50k each
+      appendAssistant(session, 200000); // 50k each
+    }
+    const total = tokenMeter.measure(session).totalTokens;
+    assert.ok(total >= 580000 && total < 917504, `total=${total}`);
+
+    await ctx.emitPreStep(agent);
+    const track = engine.speculative.getTracking(session.id);
+    assert.ok(track, 'tracking should update even below speculativeTriggerTokens');
+    assert.equal(track.pruneWillSuffice, false);
+    assert.equal(engine.speculative.get(session.id), undefined, 'must NOT start speculation below speculativeTriggerTokens');
+    assert.equal(streamCalls.length, 0);
+  });
+
+  it('4. Commit-time olderSeqsAfter aligns strictly after job.end through older.end with 0 gap and 0 overlap', async () => {
+    // contextWindow=200k -> speculativeAt=90k, compactAt=134,464
+    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
+      contextWindow: 200000,
+      provider: 'opencode-go',
+      model: 'claude-haiku-5-5',
+    });
+    session.append('turn/start', { turn: 1 });
+    appendSystem(session, 400);
+
+    // 40k prose (will be projectedOldestHalf), then 25k prose + 15k prunable tool (in newer older half), then 20k recent -> 100k.
+    appendUser(session, 80000); // 20k
+    appendAssistant(session, 80000); // 20k
+    appendUser(session, 100000); // 25k
+    const midTool = appendTool(session, 60000, 'mid-tool-after-job'); // 15k (prunable, in newer half!)
+    appendAssistant(session, 80000); // 20k
+
+    await ctx.emitPreStep(agent);
+    const job = engine.speculative.get(session.id);
+    assert.ok(job);
+    await job.promise;
+    assert.equal(job.status, 'ready');
+    assert.equal(streamCalls.length, 1);
+
+    // Push total past compactTrigger (134,464) with protected tail prose + protected tail huge tool.
+    appendUser(session, 80000); // +20k
+    const tailTool = appendTool(session, 100000, 'protected-tail-tool'); // +25k -> total ~145k
+    assert.ok(tokenMeter.measure(session).totalTokens >= 134464);
+
+    // Commit triggers -> 0 extra LLM calls, midTool pruned via olderSeqsAfter, tailTool 100% untouched!
+    await ctx.emitPreStep(agent);
+    assert.equal(streamCalls.length, 1, '0 extra LLM calls at commit');
+    assert.ok(!session.surface.nodes.includes(midTool.seq), 'midTool between job.end and older.end must be pruned');
+    assert.ok(session.surface.nodes.includes(tailTool.seq), 'protected tail tool must stay verbatim');
+    assert.equal(
+      session.deriveEventMessage(session.eventAt(tailTool.seq)).content[0].text.length,
+      100000,
+    );
+  });
+
+  it('5. Late prunable tool output at compactAt overrides speculation via Step 1 prune-only fast path', async () => {
+    // contextWindow=262144 -> speculativeAt=131,072, compactAt=196,608, olderBudgetAtFull=~117,900
+    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
+      contextWindow: 262144,
+      provider: 'opencode-go',
+      model: 'claude-haiku-5-5',
+    });
+    session.append('turn/start', { turn: 1 });
+    appendSystem(session, 400);
+
+    // At 140k: projectedOlder=[u1(25k), a1(25k), t1(50k)] -> prunable ~48.7k / 117.9k = 41.3% < 50% -> speculative fires!
+    appendUser(session, 100000); // 25k prose
+    appendAssistant(session, 100000); // 25k prose
+    appendTool(session, 200000, 'early-tool'); // 50k prunable
+    const agingTool = appendTool(session, 160000, 'aging-tool'); // 40k prunable (past 117.9k boundary)
+
+    const midTotal = tokenMeter.measure(session).totalTokens;
+    assert.ok(midTotal >= 131072 && midTotal < 196608, `midTotal=${midTotal}`);
+
+    await ctx.emitPreStep(agent);
+    const job = engine.speculative.get(session.id);
+    assert.ok(job, 'speculative job should have started');
+    await job.promise;
+    assert.equal(job.status, 'ready');
+    assert.equal(streamCalls.length, 1);
+
+    // Late prunable tool + tail pushes total to ~310k:
+    // older = 185k (prunable ~131k = 71% >= 50%), tail = 125k (>= 40%), projectedTotal = 179k < 196,608!
+    const hugeLateTool = appendTool(session, 180000, 'huge-late-tool'); // 45k prunable
+    appendUser(session, 500000); // 125k tail
+    assert.ok(tokenMeter.measure(session).totalTokens >= 196608);
+
+    // Step 1 prune-only fast path must win: 0 extra LLM calls, NO compaction/summary written, speculative draft discarded!
+    await ctx.emitPreStep(agent);
+    assert.equal(streamCalls.length, 1, '0 extra LLM calls');
+    assert.equal(session.allEvents().some((e) => e.type === 'compaction/summary'), false);
+    assert.ok(!session.surface.nodes.includes(agingTool.seq), 'agingTool pruned by Step 1');
+    assert.ok(!session.surface.nodes.includes(hugeLateTool.seq), 'hugeLateTool pruned by Step 1');
+    assert.equal(engine.speculative.get(session.id), undefined, 'speculative draft discarded');
+  });
+});
