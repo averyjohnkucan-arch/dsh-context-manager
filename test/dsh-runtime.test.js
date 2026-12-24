@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 const DSH_MODULES = '/home/user/.local/lib/node_modules/@deepseek-ai/dsh/node_modules';
 const HAS_LOCAL_DSH = existsSync(join(DSH_MODULES, '@deepseek-ai/cordis/package.json'));
 
-describe('DSH 0.2.2-rc.4 runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
+describe('DSH runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
   it('coordinates preset BasicCompactionEngine instances (auto: false + /compact delegation) and restores on dispose', async () => {
     const req = createRequire(join(DSH_MODULES, 'package.json'));
     const { Context } = await import(pathToFileURL(req.resolve('@deepseek-ai/cordis')).href);
@@ -33,6 +33,10 @@ describe('DSH 0.2.2-rc.4 runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
     });
     root.provide('sessions');
     root.set('sessions', { flush: async () => {} });
+    root.provide('sessionProjections');
+    root.set('sessionProjections', {
+      register: () => ({ dispose() {}, get: () => undefined }),
+    });
 
     // Mount two isolated preset-like scopes with BasicCompactionEngine (auto: true by default).
     const presetA = root.isolate(['compaction']);
