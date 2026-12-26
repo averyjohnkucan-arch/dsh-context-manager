@@ -23,11 +23,11 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { SessionSeq } from '@deepseek-ai/dsh-session';
 import { DEFAULTS, migrateSettings, validateSettings } from './lib/policy.js';
-import { createHeadroomCompactionEngineClass } from './lib/engine.js';
+import { createContextManagerEngineClass } from './lib/engine.js';
 import { coordinateCompactors } from './lib/integration.js';
 import { ACTION_PATH, attachWebServerRoute, createSettingsHandler } from './lib/http.js';
 
-export const HeadroomCompactionEngine = createHeadroomCompactionEngineClass(CompactionEngine, {
+export const ContextManagerEngine = createContextManagerEngineClass(CompactionEngine, {
   CompactionId,
   ManualCompactionError,
   compactCheckpointSource,
@@ -43,6 +43,8 @@ export const HeadroomCompactionEngine = createHeadroomCompactionEngineClass(Comp
   SessionSeq,
 });
 
+export const HeadroomCompactionEngine = ContextManagerEngine;
+
 async function persistJson(path, value) {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
@@ -51,6 +53,75 @@ async function persistJson(path, value) {
   } finally {
     await rm(temp, { force: true });
   }
+}
+
+/**
+ * Safely enumerate configured models with known context windows for the Settings UI
+ * preview selector. Any offline or failing adapter is skipped without blocking.
+ */
+export async function listPreviewModels(ctx) {
+  const llm = ctx?.llm;
+  if (!llm || typeof llm.listProviders !== 'function') return [];
+  let providers = [];
+  try {
+    providers = llm.listProviders() || [];
+  } catch {
+    return [];
+  }
+
+  const results = [];
+  await Promise.all(
+    providers.map(async (provider) => {
+      if (!provider?.id) return;
+      let models = [];
+      try {
+        let timer;
+        try {
+          models =
+            (await Promise.race([
+              Promise.resolve(llm.listModels?.(provider.id)),
+              new Promise((resolve) => {
+                timer = setTimeout(() => resolve([]), 2000);
+              }),
+            ])) || [];
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        return;
+      }
+      await Promise.all(
+        models.map(async (entry) => {
+          if (!entry?.id) return;
+          try {
+            const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(2000) : undefined;
+            const info = await llm.resolveModelInfo?.(provider.id, entry.id, signal);
+            const contextWindow = info?.context?.contextWindow;
+            if (!Number.isInteger(contextWindow) || contextWindow < 4096) return;
+            const defaultMaxTokens =
+              Number.isInteger(info?.defaultMaxTokens) && info.defaultMaxTokens > 0
+                ? info.defaultMaxTokens
+                : null;
+            results.push({
+              provider: provider.id,
+              providerName: provider.name || provider.id,
+              model: entry.id,
+              name: info?.name || entry.name || entry.id,
+              contextWindow,
+              defaultMaxTokens,
+            });
+          } catch {
+            // Skip models that fail resolution.
+          }
+        }),
+      );
+    }),
+  );
+
+  results.sort((a, b) =>
+    `${a.providerName} ${a.name}`.localeCompare(`${b.providerName} ${b.name}`),
+  );
+  return results;
 }
 
 export const name = 'dsh-context-manager';
@@ -73,17 +144,19 @@ export async function apply(ctx, config = {}) {
     if (error?.code !== 'ENOENT') throw error;
   }
 
-  const { settings: initialSettings, migrated } = migrateSettings(saved);
+  const { settings: initialSettings, migrated, fromVersion } = migrateSettings(saved);
   if (migrated) {
     if (saved && Object.keys(saved).length > 0) {
-      await persistJson(join(root, 'settings-legacy-backup.json'), saved);
+      const backupName =
+        fromVersion === 'v2' ? 'settings-v2-backup.json' : 'settings-legacy-backup.json';
+      await persistJson(join(root, backupName), saved);
     }
     await persistJson(settingsPath, initialSettings);
   } else if (Object.keys(saved).length === 0) {
     await persistJson(settingsPath, initialSettings);
   }
 
-  const engine = new HeadroomCompactionEngine(ctx, initialSettings);
+  const engine = new ContextManagerEngine(ctx, initialSettings);
   const integration = await coordinateCompactors(ctx, engine, BasicCompactionEngine);
 
   ctx.effect(() => async () => {
@@ -115,8 +188,10 @@ export async function apply(ctx, config = {}) {
     } else if (action !== 'list') {
       throw new Error(`Unknown context manager action: ${String(action)}`);
     }
+    const models = await listPreviewModels(ctx);
     return {
       settings: engine.settings,
+      models,
       integration: integration.status(),
       speculative: engine.speculative.snapshot(),
       pruneTracking: engine.speculative.trackingSnapshot(),

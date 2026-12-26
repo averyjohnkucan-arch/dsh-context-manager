@@ -1,43 +1,95 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHeadroomCompactionEngineClass } from '../lib/engine.js';
-import { detectConcurrencyMode } from '../lib/speculative.js';
+import { DEFAULTS, validateSettings } from '../lib/policy.js';
+import { createContextManagerEngineClass } from '../lib/engine.js';
 
-class StubCompactionEngine {
+class StubBaseCompactionEngine {
   constructor(ctx) {
     this.ctx = ctx;
   }
 }
 
-const TestEngine = createHeadroomCompactionEngineClass(StubCompactionEngine, {
-  toolPairingBalancedBefore: () => true,
-  toolPairingBalancedAfter: () => true,
-});
-
-function createHarness({
+function makeMockHarness({
   contextWindow = 200000,
-  provider = 'basalt',
-  model = 'qwen4-35b-4x',
-  reasoningEffort,
-  basaltProfile = { maxRunning: 4, model: { architecture: 'qwen4exp' }, engineOptions: {} },
-  settings = {},
-  onStream,
+  defaultMaxTokens = undefined,
+  provider = 'cloud-test',
+  model = 'test-model',
+  basaltProfile = null,
 } = {}) {
   const listeners = new Map();
+  const ctx = {
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(fn);
+      return () => {};
+    },
+    async emitWaterfall(event, payload, fallback = () => undefined) {
+      const list = listeners.get(event) || [];
+      let idx = 0;
+      const next = async () => {
+        if (idx >= list.length) return fallback();
+        const fn = list[idx++];
+        return fn(payload, next);
+      };
+      return next();
+    },
+    emit(event, ...args) {
+      for (const fn of listeners.get(event) || []) fn(...args);
+    },
+    logger: { info() {}, warn() {}, debug() {} },
+    llm: {
+      async resolveModelInfo(p, m) {
+        return {
+          provider: p,
+          id: m,
+          name: m,
+          context: { contextWindow },
+          ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }),
+        };
+      },
+      registration(p) {
+        if (p === 'basalt' && basaltProfile) {
+          return { adapter: { profile: () => basaltProfile } };
+        }
+        return null;
+      },
+    },
+    tokenMeter: {
+      estimateMessage(msg) {
+        let chars = 0;
+        for (const b of msg?.content || []) {
+          if (b.type === 'text') chars += b.text.length;
+        }
+        return Math.ceil(chars / 4) + 4;
+      },
+      measure(session) {
+        const nodes = session.surface.nodes.map((seq) => {
+          const ev = session.eventAt(seq);
+          const msg = session.deriveEventMessage(ev);
+          const tokens = ev.explicitTokens ?? this.estimateMessage(msg);
+          return { seq, tokens, heuristicTokens: tokens };
+        });
+        return {
+          nodes,
+          totalTokens: nodes.reduce((s, n) => s + n.tokens, 0),
+        };
+      },
+    },
+    sessions: {
+      flushed: 0,
+      async flush() {
+        this.flushed += 1;
+      },
+    },
+  };
+
   const events = [];
   const surfaceNodes = [];
   let replaceGeneration = 0;
-  let requestHeader = {
-    config: {
-      provider,
-      model,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-    },
-    tools: [{ name: 'bash' }],
-  };
+  let header = { config: { provider, model } };
 
   const session = {
-    id: 'sess-1',
+    id: 'sess-engine-1',
     get seq() {
       return events.length;
     },
@@ -49,13 +101,25 @@ function createHarness({
         return replaceGeneration;
       },
     },
-    requestHeader: () => requestHeader,
-    setRequestHeader: (h) => {
-      requestHeader = h;
+    requestHeader() {
+      return header;
     },
-    toolHistory: () => ({ tools: [], updates: [] }),
-    eventAt: (seq) => events[seq],
-    deriveEventMessage: (ev) => ev?.data?.message ?? (ev?.type === 'user/message' ? ev.data : null),
+    setHeader(nextHeader) {
+      header = nextHeader;
+    },
+    eventAt(seq) {
+      return events[seq];
+    },
+    deriveEventMessage(ev) {
+      if (!ev) return null;
+      if (ev.type === 'user/message' || ev.type === 'system/message' || ev.type === 'assistant/message') {
+        return ev.data?.role ? ev.data : ev.data?.message ?? null;
+      }
+      if (ev.type === 'tool/result') {
+        return ev.data?.message ?? null;
+      }
+      return null;
+    },
     append(type, data, opts = {}) {
       const seq = events.length;
       const ev = { seq, type, data, opts };
@@ -71,114 +135,24 @@ function createHarness({
       }
       return ev;
     },
-    allEvents: () => events,
-  };
-
-  const tokenMeter = {
-    estimateMessage(msg) {
-      let chars = 0;
-      for (const b of msg?.content || []) {
-        if (b.type === 'text') chars += b.text.length;
-      }
-      return Math.ceil(chars / 4) + 4;
-    },
-    measure(sess) {
-      const nodes = sess.surface.nodes.map((seq) => {
-        const msg = sess.deriveEventMessage(sess.eventAt(seq));
-        const tokens = this.estimateMessage(msg);
-        return { seq, tokens, heuristicTokens: tokens };
-      });
-      return {
-        nodes,
-        totalTokens: nodes.reduce((s, n) => s + n.tokens, 0),
-      };
+    allEvents() {
+      return events;
     },
   };
 
-  const streamCalls = [];
-  const ctx = {
-    logger: { info() {}, warn() {}, debug() {} },
-    tokenMeter,
-    sessions: {
-      flushed: 0,
-      async flush() {
-        this.flushed += 1;
-      },
-    },
-    llm: {
-      async resolveModelInfo() {
-        return { context: { contextWindow } };
-      },
-      registration(prov) {
-        if (prov === 'basalt') {
-          return { adapter: { profile: () => basaltProfile } };
-        }
-        return null;
-      },
-      async *stream(options) {
-        streamCalls.push(options);
-        if (onStream) {
-          yield* onStream(options);
-          return;
-        }
-        yield {
-          type: 'text-delta',
-          text: '## Primary Request and Intent\n- Compacted summary.\n',
-        };
-        yield { type: 'finish', finish: { kind: 'completed' } };
-      },
-    },
-    on(event, fn) {
-      if (!listeners.has(event)) listeners.set(event, []);
-      listeners.get(event).push(fn);
-      return () => {
-        const list = listeners.get(event) || [];
-        const i = list.indexOf(fn);
-        if (i >= 0) list.splice(i, 1);
-      };
-    },
-    effect() {},
-    async emitPreStep(agent, signal = new AbortController().signal) {
-      const fns = listeners.get('agent/pre-step') || [];
-      let idx = 0;
-      const next = async () => {
-        if (idx >= fns.length) return { kind: 'enter', messages: [] };
-        const fn = fns[idx++];
-        return fn({ agent, signal }, next);
-      };
-      return next();
-    },
-    emitStatus(agent, status) {
-      for (const fn of listeners.get('agent/status') || []) fn({ agent, status });
-    },
-    async emitRequest(agent, proposedConfig, signal = new AbortController().signal) {
-      const fns = listeners.get('agent/request') || [];
-      let idx = 0;
-      const next = async () => {
-        if (idx >= fns.length) return proposedConfig;
-        const fn = fns[idx++];
-        return fn({ agent, signal }, next);
-      };
-      return next();
-    },
-    async emitRequestError(agent, failure, signal = new AbortController().signal) {
-      const fns = listeners.get('agent/request-error') || [];
-      let idx = 0;
-      const next = async () => {
-        if (idx >= fns.length) return undefined;
-        const fn = fns[idx++];
-        return fn({ agent, failure, signal }, next);
-      };
-      return next();
-    },
-  };
-
+  let status = 'running';
   let maintenanceBusy = false;
   const agent = {
+    id: session.id,
     session,
-    options: { provider, model },
-    setMaintenanceBusy(v) {
-      maintenanceBusy = v;
+    get status() {
+      return status;
+    },
+    setStatus(s) {
+      status = s;
+    },
+    setMaintenanceBusy(b) {
+      maintenanceBusy = b;
     },
     runMaintenance(fn) {
       if (maintenanceBusy) throw new Error('busy');
@@ -186,486 +160,388 @@ function createHarness({
     },
   };
 
-  const engine = new TestEngine(ctx, settings);
-  return { ctx, session, agent, engine, tokenMeter, streamCalls };
+  return { ctx, session, agent };
 }
 
-function appendSystem(session, chars = 400) {
-  return session.append(
-    'system/message',
-    { message: { role: 'system', content: [{ type: 'text', text: 'S'.repeat(chars) }] } },
-    { surfaceOp: 'append' },
-  );
-}
-function appendUser(session, chars) {
-  return session.append(
-    'user/message',
-    { role: 'user', content: [{ type: 'text', text: 'U'.repeat(chars) }] },
-    { surfaceOp: 'append' },
-  );
-}
-function appendAssistant(session, chars) {
-  return session.append(
-    'assistant/message',
-    { message: { role: 'assistant', content: [{ type: 'text', text: 'A'.repeat(chars) }] } },
-    { surfaceOp: 'append' },
-  );
-}
-function appendTool(session, chars, callId = 'c1') {
-  return session.append(
-    'tool/result',
-    {
-      message: {
-        role: 'tool',
-        source: { callId },
-        content: [{ type: 'text', text: 'T'.repeat(chars) }],
-      },
-    },
-    { surfaceOp: 'append' },
-  );
-}
-
-describe('engine: Step 1 prune-only fast path (0 LLM calls)', () => {
-  it('prunes oversized tools ONLY in older region when reduction >= 50% and protects newest 40% tail', async () => {
-    // contextWindow=200k, compactHeadroom=65536 -> compactTrigger = 134,464 tokens.
-    const { session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 200000,
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-
-    // Older region (~88k tokens, dominated by 4 massive 80k-char = 20k-token tool results).
-    for (let i = 0; i < 4; i += 1) {
-      appendUser(session, 4000);
-      appendTool(session, 80000, `old-tool-${i}`);
-    }
-    // Newest 40% verbatim tail (~60k tokens, including a huge recent tool result that MUST NOT be pruned!).
-    const recentTool1 = appendTool(session, 120000, 'recent-tool-1');
-    const recentTool2 = appendTool(session, 120000, 'recent-tool-2');
-
-    const before = tokenMeter.measure(session).totalTokens;
-    assert.ok(before >= 134464, `expected ${before} >= 134464`);
-
-    const result = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
-    assert.equal(result, null); // Step 1 prune-only returns null (no LLM summary)
-    assert.equal(streamCalls.length, 0); // ZERO LLM calls!
-
-    const after = tokenMeter.measure(session).totalTokens;
-    assert.ok(after < 134464, `expected ${after} < 134464`);
-
-    // Protected tail tool results must be 100% untouched!
-    assert.ok(session.surface.nodes.includes(recentTool1.seq));
-    assert.ok(session.surface.nodes.includes(recentTool2.seq));
-    assert.equal(
-      session.deriveEventMessage(session.eventAt(recentTool1.seq)).content[0].text.length,
-      120000,
+function addMsg(session, type, text, extra = {}) {
+  if (type === 'tool/result') {
+    return session.append(
+      'tool/result',
+      { message: { role: 'tool', source: { callId: extra.callId || 'c' }, content: [{ type: 'text', text }] } },
+      { surfaceOp: 'append' },
     );
-  });
-});
+  }
+  const role = type === 'system/message' ? 'system' : type === 'assistant/message' ? 'assistant' : 'user';
+  return session.append(
+    type,
+    { role, content: [{ type: 'text', text }] },
+    { surfaceOp: 'append' },
+  );
+}
 
-describe('engine: Step 2 escalation (oldest-half summary FIRST, then newer-half prune)', () => {
-  it('summarizes oldest half before mutating surface (KV cache order), then prunes newer half, preserving 40% tail', async () => {
-    let sawPruneBeforeSummary = false;
-    const { session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 200000,
-      reasoningEffort: 'uncensored',
-      onStream: async function* () {
-        // Verify NO compaction/prune event was written BEFORE summarization!
-        if (session.allEvents().some((e) => e.type === 'compaction/prune')) {
-          sawPruneBeforeSummary = true;
-        }
-        yield {
-          type: 'text-delta',
-          text: '## Primary Request and Intent\n- Summarized oldest half cleanly.\n',
+const EngineClass = createContextManagerEngineClass(StubBaseCompactionEngine);
+
+describe('engine: Stage 1 prune-only vs Stage 2 warm-KV summarize-first', () => {
+  it('Stage 1: commits ONLY tool prunes (0 LLM calls) when dry-run reaches <= 65% target', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    let summarizeCalls = 0;
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return { summary: [{ type: 'text', text: 'summary' }], provider: 'cloud-test', model: 'test-model' };
+      },
+    });
+
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(4000)); // ~1k
+    addMsg(session, 'user/message', 'U'.repeat(20000));  // ~5k
+    // Two huge prunable tool outputs in pruneZone (~50k each -> ~100k total, prunes to ~2.6k -> saves ~97k!)
+    const t1 = addMsg(session, 'tool/result', 'T1:' + 'A'.repeat(200000), { callId: 'c1' });
+    const t2 = addMsg(session, 'tool/result', 'T2:' + 'B'.repeat(200000), { callId: 'c2' });
+    // Verbatim tail (~72k tokens > 70k verbatim budget) with a huge tool result that MUST NOT be pruned!
+    const tailTool = addMsg(session, 'tool/result', 'TAIL:' + 'Z'.repeat(288000), { callId: 'c3' });
+
+    const before = ctx.tokenMeter.measure(session);
+    assert.ok(before.totalTokens >= 170000, `expected >= 170k, got ${before.totalTokens}`);
+
+    const res = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+    assert.equal(res, null);
+    assert.equal(summarizeCalls, 0);
+
+    const after = ctx.tokenMeter.measure(session);
+    assert.ok(after.totalTokens <= 130000, `expected <= 130k target, got ${after.totalTokens}`);
+
+    // Older tool results were replaced; verbatim tail tool result is completely untouched!
+    assert.equal(session.surface.nodes.includes(t1.seq), false);
+    assert.equal(session.surface.nodes.includes(t2.seq), false);
+    assert.equal(session.surface.nodes.includes(tailTool.seq), true);
+    assert.equal(engine.recentEvents()[0].action, 'prune-only');
+  });
+
+  it('Stage 2: summarizes un-pruned prefix FIRST (warm KV), commits checkpoint, THEN prunes middle tier, leaving tail verbatim', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    const eventOrder = [];
+    let summarizedInputMessages = null;
+
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async (input) => {
+        // Verify ZERO compaction/prune events have been appended yet when summarize runs!
+        const prunesSoFar = session.allEvents().filter((e) => e.type === 'compaction/prune').length;
+        eventOrder.push({ phase: 'summarize', prunesSoFar });
+        summarizedInputMessages = input.messages;
+        return {
+          summary: [{ type: 'text', text: '## Primary Request\n- compacted cleanly' }],
+          provider: 'cloud-test',
+          model: 'test-model',
         };
-        yield { type: 'finish', finish: { kind: 'completed' } };
       },
     });
+
     session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
+    addMsg(session, 'system/message', 'SYS'.repeat(1000));
+    // Older zone: mostly non-prunable prose (~75k) + one prunable tool result in middle tier (~25k -> saves ~23k)
+    // Dry-run prune leaves ~150k > 130k target -> MUST escalate to Stage 2!
+    addMsg(session, 'user/message', 'U1:' + 'a'.repeat(100000));      // ~25k
+    addMsg(session, 'assistant/message', 'A1:' + 'b'.repeat(100000)); // ~25k
+    addMsg(session, 'user/message', 'U2:' + 'c'.repeat(100000));      // ~25k
+    const middleTool = addMsg(session, 'tool/result', 'MID:' + 'm'.repeat(100000), { callId: 'mid' }); // ~25k
+    // Verbatim tail (~72k tokens) with prunable tool result that MUST remain untouched!
+    const tailTool = addMsg(session, 'tool/result', 'TAIL:' + 'z'.repeat(288000), { callId: 'tail' });
 
-    // Older region: mostly prose (so tool pruning alone cuts < 50%!), plus one oversized tool in newer half.
-    const oldUser1 = appendUser(session, 80000); // 20k
-    const oldAsst1 = appendAssistant(session, 80000); // 20k
-    const midUser = appendUser(session, 60000); // 15k
-    const midTool = appendTool(session, 48000, 'mid-tool'); // 12k (in newer half of older region!)
-    const midAsst = appendAssistant(session, 60000); // 15k
-    // Protected 40% tail (~60k tokens).
-    const tailUser = appendUser(session, 120000); // 30k
-    const tailTool = appendTool(session, 120000, 'tail-tool'); // 30k
+    const res = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+    assert.ok(res !== null);
 
-    assert.ok(tokenMeter.measure(session).totalTokens >= 134464);
+    // 1. Summarize ran BEFORE any compaction/prune event was written (warm KV prefix!).
+    assert.equal(eventOrder.length, 1);
+    assert.equal(eventOrder[0].prunesSoFar, 0);
+    assert.equal(summarizedInputMessages[0].role, 'system');
 
-    const result = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
-    assert.ok(result !== null);
-    assert.equal(sawPruneBeforeSummary, false, 'Must summarize BEFORE pruning to preserve KV prefix!');
-    assert.equal(streamCalls.length, 1);
-    // Verify Qwen4 reasoningEffort forwarded!
-    assert.equal(streamCalls[0].reasoningEffort, 'uncensored');
-    assert.equal(streamCalls[0].purpose, 'compaction');
+    // 2. Verify event log ordering: compaction/summary + checkpoint BEFORE middle-tier compaction/prune!
+    const all = session.allEvents();
+    const summaryEv = all.find((e) => e.type === 'compaction/summary');
+    const pruneEv = all.find((e) => e.type === 'compaction/prune');
+    assert.ok(summaryEv);
+    assert.ok(pruneEv);
+    assert.ok(summaryEv.seq < pruneEv.seq, 'checkpoint must commit before middle-tier prune');
+    assert.deepEqual(pruneEv.data.shadowedSeqs, [middleTool.seq]);
 
-    // Oldest half was summarized (oldUser1, oldAsst1 shadowed).
-    assert.ok(result.shadowedSeqs.includes(oldUser1.seq));
-    assert.ok(result.shadowedSeqs.includes(oldAsst1.seq));
-    // Newer half prose (midUser, midAsst) survived intact, while midTool was pruned!
-    assert.ok(session.surface.nodes.includes(midUser.seq));
-    assert.ok(session.surface.nodes.includes(midAsst.seq));
-    assert.ok(!session.surface.nodes.includes(midTool.seq), 'midTool should have been pruned');
-    assert.ok(session.allEvents().some((e) => e.type === 'compaction/prune'));
+    // 3. Verbatim tail is completely untouched!
+    assert.equal(session.surface.nodes.includes(tailTool.seq), true);
 
-    // Newest 40% tail completely untouched!
-    assert.ok(session.surface.nodes.includes(tailUser.seq));
-    assert.ok(session.surface.nodes.includes(tailTool.seq));
-    assert.equal(
-      session.deriveEventMessage(session.eventAt(tailTool.seq)).content[0].text.length,
-      120000,
-    );
+    // 4. Context dropped cleanly below trigger (and only 1 LLM call!).
+    const after = ctx.tokenMeter.measure(session);
+    assert.ok(after.totalTokens < 170000);
+    assert.equal(engine.recentEvents()[0].action, 'summarize-and-prune');
+  });
+
+  it('KISS rule: accepts post-Stage-2 between target (65%) and trigger (85%) without a 2nd LLM summary call', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    let summarizeCalls = 0;
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return {
+          summary: [{ type: 'text', text: 'compact summary' }],
+          provider: 'cloud-test',
+          model: 'test-model',
+        };
+      },
+    });
+
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    // Total ~176k: 4 equal non-prunable blocks of ~26k in pruneZone + ~72k tail.
+    // Stage 2 summarizes bottom ~33% (~52k) -> leaves ~124k-140k (< 170k trigger).
+    addMsg(session, 'user/message', 'a'.repeat(104000));
+    addMsg(session, 'assistant/message', 'b'.repeat(104000));
+    addMsg(session, 'user/message', 'c'.repeat(104000));
+    addMsg(session, 'assistant/message', 'd'.repeat(104000));
+    addMsg(session, 'user/message', 't'.repeat(288000));
+
+    await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal);
+    assert.equal(summarizeCalls, 1);
   });
 });
 
-describe('engine: speculative background pre-compaction & KV pre-warming', () => {
-  it('runs concurrently on multi-slot local Basalt, pre-warms KV, and commits with 0 extra LLM calls at compactAt', async () => {
-    // contextWindow=200k -> speculativeAt = 90k (clamped 55% headroom = 110k -> 90k), compactAt = 134,464
-    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 200000,
-      provider: 'basalt',
-      model: 'qwen4-35b-4x',
-      reasoningEffort: 'uncensored',
-      basaltProfile: { maxRunning: 4, model: { architecture: 'qwen4exp' }, engineOptions: {} },
+describe('engine: idle turn-end compaction & Option A speculative pre-compaction', () => {
+  it('compacts automatically on agent/status === idle when compactOnTurnEnd is true', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    let summarizeCalls = 0;
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return { summary: [{ type: 'text', text: 'idle summary' }], provider: 'cloud-test', model: 'test-model' };
+      },
     });
-    assert.equal(detectConcurrencyMode(ctx, 'basalt', 'qwen4-35b-4x'), 'concurrent-local');
 
+    // Completed turn (no open turn!) that ended above 85% trigger.
     session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-    // Fill to ~100k tokens (between speculativeTrigger 90k and compactTrigger 134k), prose-heavy.
-    for (let i = 0; i < 5; i += 1) {
-      appendUser(session, 40000);
-      appendAssistant(session, 40000);
-    }
-    assert.ok(tokenMeter.measure(session).totalTokens >= 90000);
-    assert.ok(tokenMeter.measure(session).totalTokens < 134464);
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    addMsg(session, 'user/message', 'a'.repeat(160000));
+    addMsg(session, 'assistant/message', 'b'.repeat(160000));
+    addMsg(session, 'user/message', 'c'.repeat(160000));
+    addMsg(session, 'assistant/message', 'd'.repeat(288000));
+    session.append('turn/end', { turn: 1 });
+    agent.setStatus('idle');
 
-    // Pre-step crosses speculativeTrigger -> kicks off background summary!
-    await ctx.emitPreStep(agent);
-    const job = engine.speculative.get(session.id);
-    assert.ok(job, 'speculative job should have started');
-    assert.equal(job.mode, 'concurrent-local');
-    // No compaction/start written during speculation!
-    assert.equal(session.allEvents().some((e) => e.type === 'compaction/start'), false);
+    ctx.emit('agent/status', { agent, status: 'idle' });
+    await new Promise((r) => setTimeout(r, 30));
 
-    // Wait for speculative job + pre-warm to settle.
-    await job.promise;
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(job.status, 'ready');
-    // Stream call 1 = speculative summary, Stream call 2 = local KV pre-warm (maxTokens: 1)!
-    assert.equal(streamCalls.length, 2);
-    assert.equal(streamCalls[1].maxTokens, 1);
-    assert.equal(streamCalls[1].reasoningEffort, 'uncensored');
-
-    // Append new turns AFTER speculative span pushing total over compactTrigger (134,464).
-    const newTurn = appendUser(session, 160000); // +40k -> ~140k
-    assert.ok(tokenMeter.measure(session).totalTokens >= 134464);
-
-    // Hard compaction triggers -> commits speculative draft with ZERO new summary LLM calls!
-    const callsBeforeCommit = streamCalls.length;
-    await ctx.emitPreStep(agent);
-    assert.equal(streamCalls.length, callsBeforeCommit, 'Should reuse ready speculative summary!');
-    assert.ok(session.surface.nodes.includes(newTurn.seq), 'New turn after speculative span preserved!');
-    assert.ok(session.allEvents().some((e) => e.type === 'compaction/summary'));
+    assert.equal(summarizeCalls, 1);
+    assert.equal(ctx.sessions.flushed, 1);
+    assert.ok(ctx.tokenMeter.measure(session).totalTokens < 170000);
   });
 
-  it('never pre-warms KV on cloud providers', async () => {
-    const { ctx, session, agent, engine, streamCalls } = createHarness({
-      contextWindow: 200000,
-      provider: 'opencode-go',
-      model: 'claude-haiku-5-5',
+  it('silently skips turn-end compaction if agent.runMaintenance throws busy', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    let summarizeCalls = 0;
+    new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return { summary: [{ type: 'text', text: 'x' }], provider: 'cloud-test', model: 'test-model' };
+      },
     });
-    assert.equal(detectConcurrencyMode(ctx, 'opencode-go', 'claude-haiku-5-5'), 'concurrent-cloud');
-
     session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-    for (let i = 0; i < 5; i += 1) {
-      appendUser(session, 40000);
-      appendAssistant(session, 40000);
-    }
-    await ctx.emitPreStep(agent);
-    const job = engine.speculative.get(session.id);
-    assert.ok(job);
-    await job.promise;
+    addMsg(session, 'user/message', 'a'.repeat(700000));
+    session.append('turn/end', { turn: 1 });
+    agent.setStatus('idle');
+    agent.setMaintenanceBusy(true);
+
+    ctx.emit('agent/status', { agent, status: 'idle' });
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(job.status, 'ready');
-    assert.equal(streamCalls.length, 1, 'Cloud must NOT send KV pre-warm call!');
+    assert.equal(summarizeCalls, 0);
   });
 
-  it('1x local model uses idle-only speculation and aborts immediately if foreground resumes below compactAt', async () => {
-    let releaseStream;
-    let streamAborted = false;
-    const { ctx, session, agent, engine } = createHarness({
-      contextWindow: 200000,
-      provider: 'basalt',
-      model: 'deepseek-80g-1x',
-      basaltProfile: { maxRunning: 1, model: { architecture: 'deepseek41' }, engineOptions: {} },
-      onStream: async function* (opts) {
-        await new Promise((resolve, reject) => {
-          releaseStream = resolve;
-          opts.signal?.addEventListener('abort', () => {
-            streamAborted = true;
-            reject(new Error('aborted'));
+  it('Option A speculative: skips at 80% if dry-run prune hits 65% target; starts & reuses draft if summary needed', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000, provider: 'cloud-test' });
+    let summarizeCalls = 0;
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return { summary: [{ type: 'text', text: 'speculative draft' }], provider: 'cloud-test', model: 'test-model' };
+      },
+    });
+
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    // Put context at ~81% (162k tokens >= 160k speculative trigger, < 170k hard trigger) with non-prunable prose.
+    addMsg(session, 'user/message', 'a'.repeat(120000));      // 30k
+    addMsg(session, 'assistant/message', 'b'.repeat(120000)); // 30k
+    addMsg(session, 'user/message', 'c'.repeat(120000));      // 30k
+    addMsg(session, 'assistant/message', 'd'.repeat(120000)); // 30k
+    addMsg(session, 'user/message', 'e'.repeat(164000));      // 41k -> total ~162k
+
+    await ctx.emitWaterfall('agent/pre-step', { agent, signal: new AbortController().signal });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(summarizeCalls, 1);
+    const job = engine.speculative.get(session.id);
+    assert.ok(job && job.status === 'ready');
+
+    // Now push over 85% trigger (170k) -> should REUSE ready speculative draft with 0 additional LLM calls!
+    addMsg(session, 'assistant/message', 'f'.repeat(80000)); // +20k -> ~182k
+    await ctx.emitWaterfall('agent/pre-step', { agent, signal: new AbortController().signal });
+    assert.equal(summarizeCalls, 1);
+    assert.equal(engine.recentEvents()[0].action, 'speculative-commit');
+  });
+
+  it('Option A speculative: skips at 80% when dry-run prune alone reaches <= 65% target', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000, provider: 'cloud-test' });
+    let summarizeCalls = 0;
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return { summary: [{ type: 'text', text: 'should not run' }], provider: 'cloud-test', model: 'test-model' };
+      },
+    });
+
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    // Giant prunable tool outputs in pruneZone (~90k -> prunes to ~2.6k -> projected post-prune at 170k = ~82k <= 130k target!)
+    addMsg(session, 'tool/result', 'BIG1:' + 'a'.repeat(180000), { callId: 'c1' }); // 45k
+    addMsg(session, 'tool/result', 'BIG2:' + 'b'.repeat(180000), { callId: 'c2' }); // 45k
+    addMsg(session, 'user/message', 'c'.repeat(288000));                           // 72k -> total ~163k (81.5%)
+
+    await ctx.emitWaterfall('agent/pre-step', { agent, signal: new AbortController().signal });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(summarizeCalls, 0);
+    assert.equal(engine.speculative.get(session.id), undefined);
+    const tracking = engine.speculative.getTracking(session.id);
+    assert.equal(tracking.pruneWillSuffice, true);
+  });
+
+  it('idle-local (1x local model): runs speculative only on idle and aborts on foreground pre-step', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000, provider: 'basalt', model: 'local-1x' });
+    let aborted = false;
+    let summarizeCalls = 0;
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async (_input, _agent, signal) => {
+        summarizeCalls += 1;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(signal.reason || new Error('aborted'));
           });
         });
-        yield { type: 'text-delta', text: 'summary' };
-        yield { type: 'finish', finish: { kind: 'completed' } };
       },
     });
-    assert.equal(detectConcurrencyMode(ctx, 'basalt', 'deepseek-80g-1x'), 'idle-local');
 
     session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-    for (let i = 0; i < 5; i += 1) {
-      appendUser(session, 40000);
-      appendAssistant(session, 40000);
-    }
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    addMsg(session, 'user/message', 'a'.repeat(120000));
+    addMsg(session, 'assistant/message', 'b'.repeat(120000));
+    addMsg(session, 'user/message', 'c'.repeat(120000));
+    addMsg(session, 'assistant/message', 'd'.repeat(120000));
+    addMsg(session, 'user/message', 'e'.repeat(164000)); // ~162k (81%)
 
-    // Mid-step pre-step MUST NOT start speculation on 1x local model!
-    await ctx.emitPreStep(agent);
-    assert.equal(engine.speculative.get(session.id), undefined);
+    // Foreground pre-step does NOT start idle-local speculation.
+    await ctx.emitWaterfall('agent/pre-step', { agent, signal: new AbortController().signal });
+    assert.equal(summarizeCalls, 0);
 
-    // Transition to idle -> starts idle speculative job!
-    ctx.emitStatus(agent, 'idle');
+    // Turn ends -> idle starts idle-local speculation.
+    session.append('turn/end', { turn: 1 });
+    agent.setStatus('idle');
+    ctx.emit('agent/status', { agent, status: 'idle' });
     await new Promise((r) => setTimeout(r, 20));
-    const job = engine.speculative.get(session.id);
-    assert.ok(job);
-    assert.equal(job.mode, 'idle-local');
-    assert.equal(job.status, 'running');
+    assert.equal(summarizeCalls, 1);
 
-    // Foreground turn starts before compactAt -> immediately aborts idle job so GPU is free!
-    await ctx.emitPreStep(agent);
-    assert.equal(streamAborted, true);
-    assert.equal(engine.speculative.get(session.id), undefined);
-    releaseStream?.();
+    // User resumes foreground below trigger -> aborts idle-local immediately!
+    session.append('turn/start', { turn: 2 });
+    agent.setStatus('running');
+    await ctx.emitWaterfall('agent/pre-step', { agent, signal: new AbortController().signal });
+    assert.equal(aborted, true);
   });
-});
 
-describe('engine: compactNow (/compact), model-switch, and context-overflow recovery', () => {
-  it('compactNow compacts oldest half, flushes session, and rejects when busy', async () => {
-    const { ctx, session, agent, engine } = createHarness({ contextWindow: 200000 });
-    appendSystem(session, 400);
-    appendUser(session, 20000);
-    appendAssistant(session, 20000);
-    appendUser(session, 20000);
-    appendAssistant(session, 20000);
+  it('recovers via agent/request-finish on both CONTEXT_WINDOW_EXCEEDED and max-tokens', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => ({
+        summary: [{ type: 'text', text: 'overflow summary' }],
+        provider: 'cloud-test',
+        model: 'test-model',
+      }),
+    });
 
-    const res = await engine.compactNow(agent, new AbortController().signal, 'cmd-1');
-    assert.ok(res);
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    addMsg(session, 'user/message', 'a'.repeat(160000));
+    addMsg(session, 'assistant/message', 'b'.repeat(160000));
+    addMsg(session, 'user/message', 'c'.repeat(160000));
+    addMsg(session, 'assistant/message', 'd'.repeat(160000));
+    addMsg(session, 'user/message', 'e'.repeat(160000));
+
+    const res1 = await ctx.emitWaterfall('agent/request-finish', {
+      agent,
+      reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long' } },
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(res1, { kind: 'retry' });
+
+    const res2 = await ctx.emitWaterfall('agent/request-finish', {
+      agent,
+      reason: { kind: 'max-tokens', maxTokens: 4096 },
+      signal: new AbortController().signal,
+    });
+    assert.equal(res2.kind, 'retry');
+    assert.equal(typeof res2.beforeResend, 'function');
+    const genBeforeResend = session.surface.replaceGeneration;
+    await res2.beforeResend();
+    assert.ok(session.surface.replaceGeneration > genBeforeResend);
+  });
+
+  it('compacts on model switch inside agent/pre-step when modelSelection changes', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000, provider: 'cloud-test', model: 'big-model' });
+    ctx.llm.resolveModelInfo = async (p, m) => ({
+      provider: p,
+      id: m,
+      name: m,
+      context: { contextWindow: m === 'small-model' ? 64000 : 200000 },
+    });
+    let summarizeCalls = 0;
+    new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => {
+        summarizeCalls += 1;
+        return { summary: [{ type: 'text', text: 'switched summary' }], provider: 'cloud-test', model: 'small-model' };
+      },
+    });
+
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(2000));
+    addMsg(session, 'user/message', 'a'.repeat(80000));      // 20k
+    addMsg(session, 'assistant/message', 'b'.repeat(80000)); // 20k
+    addMsg(session, 'user/message', 'c'.repeat(80000));      // 20k -> 60.5k > 54.4k (85% of 64k)
+
+    await ctx.emitWaterfall('agent/pre-step', {
+      agent,
+      modelSelection: { provider: 'cloud-test', model: 'small-model' },
+      signal: new AbortController().signal,
+    });
+    assert.equal(summarizeCalls, 1);
+    assert.ok(ctx.tokenMeter.measure(session).totalTokens < 54400);
+  });
+
+  it('supports manual /compact (compactNow) with middle-tier prune and session flush', async () => {
+    const { ctx, session, agent } = makeMockHarness({ contextWindow: 200000 });
+    const engine = new EngineClass(ctx, DEFAULTS, {
+      summarize: async () => ({
+        summary: [{ type: 'text', text: 'manual compact summary' }],
+        provider: 'cloud-test',
+        model: 'test-model',
+      }),
+    });
+
+    session.append('turn/start', { turn: 1 });
+    addMsg(session, 'system/message', 'S'.repeat(4000));
+    addMsg(session, 'user/message', 'a'.repeat(80000));
+    addMsg(session, 'assistant/message', 'b'.repeat(80000));
+    const midTool = addMsg(session, 'tool/result', 'MID:' + 'm'.repeat(80000), { callId: 'm1' });
+    const tailMsg = addMsg(session, 'user/message', 't'.repeat(200000));
+    session.append('turn/end', { turn: 1 });
+    agent.setStatus('idle');
+
+    const res = await engine.compactNow(agent, new AbortController().signal);
+    assert.ok(res && res.compactionId);
     assert.equal(ctx.sessions.flushed, 1);
-
-    agent.setMaintenanceBusy(true);
-    assert.throws(
-      () => engine.compactNow(agent, new AbortController().signal),
-      (err) => err.code === 'busy',
-    );
-  });
-
-  it('model switch to smaller window triggers compaction before switching', async () => {
-    const { ctx, session, agent, streamCalls } = createHarness({
-      contextWindow: 100000,
-      provider: 'basalt',
-      model: 'big-model',
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-    // 80k tokens exceeds 100k model's compactTrigger (65k).
-    for (let i = 0; i < 4; i += 1) {
-      appendUser(session, 40000);
-      appendAssistant(session, 40000);
-    }
-    const nextCfg = await ctx.emitRequest(agent, { provider: 'basalt', model: 'small-model' });
-    assert.equal(nextCfg.model, 'small-model');
-    assert.ok(streamCalls.length >= 1);
-  });
-
-  it('context-overflow error triggers recovery and returns { kind: retry }', async () => {
-    const { ctx, session, agent } = createHarness({ contextWindow: 200000 });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-    appendUser(session, 20000);
-    appendAssistant(session, 20000);
-    appendUser(session, 20000);
-    appendAssistant(session, 20000);
-
-    const action = await ctx.emitRequestError(agent, { code: 'CONTEXT_WINDOW_EXCEEDED' });
-    assert.deepEqual(action, { kind: 'retry' });
-  });
-});
-
-describe('engine: v2.1.0 projected-at-full prune tracking (Option A)', () => {
-  it('1. Lookahead prune-sufficient stays silent (0 LLM calls) when aging tool pushes projectedPruneRatio >= 50%', async () => {
-    // contextWindow=200k -> speculativeAt=90k, compactAt=134,464, olderBudgetAtFull=~80,616
-    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 200000,
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-
-    // First 35k is non-prunable prose (so currentOlder at ~60% of 100k = 60k would see <50% prunable if tool sits past 60k).
-    appendUser(session, 70000); // 17.5k prose
-    appendAssistant(session, 70000); // 17.5k prose
-    // Next 45k is a massive prunable tool output (180k chars -> saves ~43.7k tokens > 50% of 80.6k olderBudgetAtFull!).
-    appendTool(session, 180000, 'aging-big-tool'); // ~45k
-    // Plus 20k recent prose -> total ~100k (inside speculativeWindow [90k..134k]).
-    appendUser(session, 80000); // 20k
-
-    const total = tokenMeter.measure(session).totalTokens;
-    assert.ok(total >= 90000 && total < 134464, `total=${total}`);
-
-    await ctx.emitPreStep(agent);
-    const track = engine.speculative.getTracking(session.id);
-    assert.ok(track);
-    assert.equal(track.pruneWillSuffice, true);
-    assert.ok(track.projectedPruneRatio >= 0.5);
-    assert.equal(engine.speculative.get(session.id), undefined);
-    assert.equal(streamCalls.length, 0);
-  });
-
-  it('2. Lookahead ratio drop summarizes "if full" projectedOldestHalf (larger than currentOlder half)', async () => {
-    // contextWindow=200k -> speculativeAt=90k, compactAt=134,464, olderBudgetAtFull=~80,616, oldestHalfBudgetAtFull=~40,308
-    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 200000,
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-
-    // Start with a 35k prunable tool (saves ~33.7k), then 45k of non-prunable prose, then 20k recent prose -> total ~100k.
-    // In currentOlder (~60k), 33.7k/60k = 56% >= 50%!
-    // In projectedOlderAtFull (~80.6k), 33.7k/80.6k = 41.8% < 50%!
-    const t0 = appendTool(session, 140000, 'old-tool'); // ~35k
-    const p1 = appendUser(session, 60000); // 15k
-    const p2 = appendAssistant(session, 60000); // 15k
-    const p3 = appendUser(session, 60000); // 15k
-    appendAssistant(session, 80000); // 20k
-
-    const total = tokenMeter.measure(session).totalTokens;
-    assert.ok(total >= 90000 && total < 134464, `total=${total}`);
-
-    await ctx.emitPreStep(agent);
-    const track = engine.speculative.getTracking(session.id);
-    assert.ok(track);
-    assert.equal(track.pruneWillSuffice, false);
-    assert.ok(track.projectedPruneRatio < 0.5);
-
-    const job = engine.speculative.get(session.id);
-    assert.ok(job, 'speculative job should have fired');
-    // projectedOldestHalf targets ~40.3k -> includes [t0] (35k) or [t0, p1] (50k), NOT just a tiny currentOlder half.
-    assert.ok(job.shadowedSeqs.includes(t0.seq));
-    assert.ok(job.shadowedRouteTokenCount >= 35000);
-    await job.promise;
-    assert.equal(job.status, 'ready');
-    assert.ok(streamCalls.length >= 1);
-    void p1;
-    void p2;
-    void p3;
-  });
-
-  it('3. Below speculativeTriggerTokens stays silent (Option A) while continuously updating tracking', async () => {
-    // 1M window -> speculativeAt = 917,504, compactAt = 983,040. Fill to ~600k (60%) pure prose!
-    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 1048576,
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-    for (let i = 0; i < 6; i += 1) {
-      appendUser(session, 200000); // 50k each
-      appendAssistant(session, 200000); // 50k each
-    }
-    const total = tokenMeter.measure(session).totalTokens;
-    assert.ok(total >= 580000 && total < 917504, `total=${total}`);
-
-    await ctx.emitPreStep(agent);
-    const track = engine.speculative.getTracking(session.id);
-    assert.ok(track, 'tracking should update even below speculativeTriggerTokens');
-    assert.equal(track.pruneWillSuffice, false);
-    assert.equal(engine.speculative.get(session.id), undefined, 'must NOT start speculation below speculativeTriggerTokens');
-    assert.equal(streamCalls.length, 0);
-  });
-
-  it('4. Commit-time olderSeqsAfter aligns strictly after job.end through older.end with 0 gap and 0 overlap', async () => {
-    // contextWindow=200k -> speculativeAt=90k, compactAt=134,464
-    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 200000,
-      provider: 'opencode-go',
-      model: 'claude-haiku-5-5',
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-
-    // 40k prose (will be projectedOldestHalf), then 25k prose + 15k prunable tool (in newer older half), then 20k recent -> 100k.
-    appendUser(session, 80000); // 20k
-    appendAssistant(session, 80000); // 20k
-    appendUser(session, 100000); // 25k
-    const midTool = appendTool(session, 60000, 'mid-tool-after-job'); // 15k (prunable, in newer half!)
-    appendAssistant(session, 80000); // 20k
-
-    await ctx.emitPreStep(agent);
-    const job = engine.speculative.get(session.id);
-    assert.ok(job);
-    await job.promise;
-    assert.equal(job.status, 'ready');
-    assert.equal(streamCalls.length, 1);
-
-    // Push total past compactTrigger (134,464) with protected tail prose + protected tail huge tool.
-    appendUser(session, 80000); // +20k
-    const tailTool = appendTool(session, 100000, 'protected-tail-tool'); // +25k -> total ~145k
-    assert.ok(tokenMeter.measure(session).totalTokens >= 134464);
-
-    // Commit triggers -> 0 extra LLM calls, midTool pruned via olderSeqsAfter, tailTool 100% untouched!
-    await ctx.emitPreStep(agent);
-    assert.equal(streamCalls.length, 1, '0 extra LLM calls at commit');
-    assert.ok(!session.surface.nodes.includes(midTool.seq), 'midTool between job.end and older.end must be pruned');
-    assert.ok(session.surface.nodes.includes(tailTool.seq), 'protected tail tool must stay verbatim');
-    assert.equal(
-      session.deriveEventMessage(session.eventAt(tailTool.seq)).content[0].text.length,
-      100000,
-    );
-  });
-
-  it('5. Late prunable tool output at compactAt overrides speculation via Step 1 prune-only fast path', async () => {
-    // contextWindow=262144 -> speculativeAt=131,072, compactAt=196,608, olderBudgetAtFull=~117,900
-    const { ctx, session, agent, engine, tokenMeter, streamCalls } = createHarness({
-      contextWindow: 262144,
-      provider: 'opencode-go',
-      model: 'claude-haiku-5-5',
-    });
-    session.append('turn/start', { turn: 1 });
-    appendSystem(session, 400);
-
-    // At 140k: projectedOlder=[u1(25k), a1(25k), t1(50k)] -> prunable ~48.7k / 117.9k = 41.3% < 50% -> speculative fires!
-    appendUser(session, 100000); // 25k prose
-    appendAssistant(session, 100000); // 25k prose
-    appendTool(session, 200000, 'early-tool'); // 50k prunable
-    const agingTool = appendTool(session, 160000, 'aging-tool'); // 40k prunable (past 117.9k boundary)
-
-    const midTotal = tokenMeter.measure(session).totalTokens;
-    assert.ok(midTotal >= 131072 && midTotal < 196608, `midTotal=${midTotal}`);
-
-    await ctx.emitPreStep(agent);
-    const job = engine.speculative.get(session.id);
-    assert.ok(job, 'speculative job should have started');
-    await job.promise;
-    assert.equal(job.status, 'ready');
-    assert.equal(streamCalls.length, 1);
-
-    // Late prunable tool + tail pushes total to ~310k:
-    // older = 185k (prunable ~131k = 71% >= 50%), tail = 125k (>= 40%), projectedTotal = 179k < 196,608!
-    const hugeLateTool = appendTool(session, 180000, 'huge-late-tool'); // 45k prunable
-    appendUser(session, 500000); // 125k tail
-    assert.ok(tokenMeter.measure(session).totalTokens >= 196608);
-
-    // Step 1 prune-only fast path must win: 0 extra LLM calls, NO compaction/summary written, speculative draft discarded!
-    await ctx.emitPreStep(agent);
-    assert.equal(streamCalls.length, 1, '0 extra LLM calls');
-    assert.equal(session.allEvents().some((e) => e.type === 'compaction/summary'), false);
-    assert.ok(!session.surface.nodes.includes(agingTool.seq), 'agingTool pruned by Step 1');
-    assert.ok(!session.surface.nodes.includes(hugeLateTool.seq), 'hugeLateTool pruned by Step 1');
-    assert.equal(engine.speculative.get(session.id), undefined, 'speculative draft discarded');
+    assert.equal(session.surface.nodes.includes(midTool.seq), false);
+    assert.equal(session.surface.nodes.includes(tailMsg.seq), true);
   });
 });

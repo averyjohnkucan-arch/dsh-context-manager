@@ -1,56 +1,39 @@
-# dsh-context-manager (v2.1.0)
+# dsh-context-manager (v3.0.0)
 
-Headroom-based, two-step prune-then-compact plugin with protected verbatim tail and projected-at-full concurrency-aware speculative pre-compaction for **DeepSeek Harness (`0.2.2-rc.4`+)**.
+KISS 3-tier staged prune-then-summarize context manager with warm-KV ordering, protected verbatim tail, and speculative pre-compaction for **DeepSeek Harness** (harness-version agnostic).
 
 ## How it works
 
-### 1. Headroom-based triggers (scales from 64k to 4M+ context windows)
-Instead of naive fixed percentage triggers (which starve small windows and waste hundreds of thousands of tokens on 1M–4M windows), compaction triggers based on **remaining tokens before `contextWindow`**:
+### 1. Trigger, Output Reserve & Compaction Target
+- **Trigger (default `85%`):** Either a percentage of the model's context window (`50%–95%`) OR an explicit **Output limit** token reserve on the right (`trigger = contextWindow − outputReserveTokens`).
+- **Honor model max output cap (default on):** Ensures `trigger <= contextWindow − modelMaxTokens` whenever the model declares a real output cap (`< 50%` of window), while ignoring bogus `maxTokens === contextWindow` declarations.
+- **Target (default `65%`):** Desired context fullness after compaction, creating a clean 20% hysteresis runway.
+- **Step-end & turn-end triggers:** Compacts on `agent/pre-step` when `>= trigger`, and also when a turn finishes (`agent/status === 'idle'` via `agent.runMaintenance`) if `compactOnTurnEnd` is enabled.
 
-| Window | Default hard headroom (`65,536`) | Hard trigger | Speculative trigger (`131,072`) |
-|---:|---:|---:|---:|
-| 128k | 44.8k (clamped ≤35%) | 83.2k (65.0%) | 57.6k (45.0%) |
-| 262k | 65.5k | 196.6k (75.0%) | 131.1k (50.0%) |
-| 500k | 65.5k | 434.5k (86.9%) | 368.9k (73.8%) |
-| 1M | 65.5k | 983.0k (93.8%) | 917.5k (87.5%) |
-| 4M | 65.5k | 4.13M (98.4%) | 4.06M (96.9%) |
+### 2. 3-Tier Staged Pipeline (`[Summarized | Pruned | Verbatim]`)
+At compaction time, the system prompt (index 0) and the newest **Verbatim Tail** (`trigger − pruneZone`, default `~35%` of the window) are always protected untouched. All cuts align to balanced tool-call/result pairs.
 
-Models declaring `maxTokens === contextWindow` (e.g., Basalt local profiles, Flint, SubQ, Kimi) are handled cleanly without zeroing out the message budget.
+1. **Stage 1 — Dry-Run Tool Prune (0 LLM calls):**
+   Middle-prunes oversized `tool/result` outputs (`> 8,192` chars → `4,096` head + marker + `1,024` tail, all configurable) inside the older **Tool-Prune Zone** (default `50%`).
+   - If the dry-run brings total context `<= Target (65%)`, commits **only** the tool prunes and stops (**0 LLM calls**).
+2. **Stage 2 — Warm-KV Summarize-First + Middle-Tier Prune:**
+   If dry-run pruning alone would not hit `Target (65%)`:
+   - Computes the balanced bottom **`33%` of remaining post-prune tokens** (capped inside the `50%` prune zone).
+   - **Appends the compaction prompt to `[system, ...bottomSpan]` FIRST** while the original prefix is 100% warm in the KV cache (zero wasted re-prefill!).
+   - Commits the `<compacted-summary>` checkpoint replacing `bottomSpan`, then commits tool prunes on the **middle tier** (`bottomSpan.end+1 .. pruneZone.end`), leaving the newest `~35%` verbatim.
+   - **KISS rule:** Accepts the result as soon as context is `< Trigger (85%)`; only escalates (bounded by `maxCompactionPasses`) if still `>= Trigger`.
 
-### 2. Protected 40% verbatim tail + Two-step prune-then-compact
-At hard compaction time, the active conversation is partitioned (keeping the system prompt at index 0 untouched and aligning every edge to balanced tool-call/result pairs):
-
-1. **Protected Verbatim Tail (newest `40%`):** Never pruned, never summarized.
-2. **Step 1 — Dry-Run Tool-Result Prune Fast Path (0 LLM calls):**
-   Dry-runs middle-pruning of oversized `tool/result` outputs (`> 8,192` chars → `4,096` head + marker + `1,024` tail) **only inside the older region**.
-   - If pruning cuts the older region by **≥50%** and drops total tokens below the hard trigger, commits those prunes only and stops (**zero LLM calls**).
-3. **Step 2 — Escalation (Oldest-Half Summary + Newer-Half Prune):**
-   When pruning alone is not enough, splits the older region at its balanced midpoint:
-   - Summarizes the **oldest half FIRST** (while the conversation prefix KV cache is still hot — or commits a ready speculative summary!) into one `<compacted-summary>` checkpoint.
-   - Immediately prunes oversized tool outputs in the **newer half** of the older region.
-   - Leaves the **newest 40% verbatim tail** completely untouched.
-
-### 3. Concurrency-aware speculative pre-compaction & local KV pre-warming
-When remaining tokens drop below `speculativeHeadroomTokens` (and Step 1 pruning alone will not suffice):
-- **Cloud APIs & multi-slot local Basalt profiles (`maxRunning >= 2`):** Runs background summarization of the oldest immutable half concurrently (forwarding `reasoningEffort` so Qwen4 steering pool keys stay aligned). On multi-slot local models (`prewarmLocalKv: true`), optionally sends a best-effort `maxTokens: 1` pre-warm on the simulated post-commit prefix so Basalt caches it in RAM/NVMe.
-- **Single-slot (`1x`) local models:** Never blocks an active foreground turn; runs **only during idle time between turns** and aborts immediately if a new turn starts before the hard trigger.
-- Never writes `compaction/start` during speculation; commits atomically via `selected-span` stability verification when hard compaction (or `/compact`) triggers.
+### 3. Lean Speculative Pre-Compaction (Option A)
+- Starts early at `Trigger − Speculative Lead` (default `5%` lead → **`80%`**) **only** when dry-run tool pruning alone would not reach `Target (65%)`.
+- Concurrent on cloud APIs & multi-slot local Basalt profiles (with optional 1-token local KV pre-warm); idle-only on `1x` local models (aborts immediately if a new turn starts before trigger).
 
 ## Install
-
-In DeepSeek Harness (`0.2.2-rc.4`+):
 
 ```sh
 dsh plugin --profile web add github:averyjohnkucan-arch/dsh-context-manager
 ```
 
-Or in **Plugins → Add plugin**, paste:
-
-```
-https://github.com/averyjohnkucan-arch/dsh-context-manager
-```
-
-Settings are available in **Settings → Models → Headroom Compaction** and stored at `$DSH_HOME/dsh-context-manager/settings.json`.
+Configure in **Settings → Context Manager** or **Plugins → dsh-context-manager → Configure**. Settings persist at `$DSH_HOME/dsh-context-manager/settings.json` (v1 and v2 settings migrate automatically with backup).
 
 ## Testing
 

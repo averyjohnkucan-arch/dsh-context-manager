@@ -20,7 +20,6 @@ describe('DSH runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
     const { coordinateCompactors } = await import('../lib/integration.js');
 
     const root = new Context();
-    // Minimal mock services required by BasicCompactionEngine
     root.provide('llm');
     root.set('llm', {
       resolveModelInfo: async () => ({ context: { contextWindow: 1048576 } }),
@@ -38,7 +37,6 @@ describe('DSH runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
       register: () => ({ dispose() {}, get: () => undefined }),
     });
 
-    // Mount two isolated preset-like scopes with BasicCompactionEngine (auto: true by default).
     const presetA = root.isolate(['compaction']);
     const presetB = root.isolate(['compaction']);
     const f1 = presetA.plugin(BasicCompactionEngine, { auto: true });
@@ -67,7 +65,6 @@ describe('DSH runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
     assert.equal(st.conflictingAutomaticCompactors, 0);
     assert.equal(st.delegatedManualCompactors, 2);
 
-    // Calling compactNow on presetA's isolated ctx.compaction delegates to our host engine!
     await presetA.get('compaction').compactNow({}, new AbortController().signal);
     assert.deepEqual(calls, [['compactNow', 2]]);
 
@@ -79,14 +76,23 @@ describe('DSH runtime integration', { skip: !HAS_LOCAL_DSH }, () => {
     await root.fiber.dispose();
   });
 
-  it('migrates legacy settings.json and persists v2 settings atomically', async () => {
+  it('migrates v2 settings.json cleanly into v3 defaults', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-cm-test-'));
     try {
       const { migrateSettings, DEFAULTS } = await import('../lib/policy.js');
-      const { settings, migrated } = migrateSettings({ outputBuffer: 32768, retainPercent: 40 });
+      const { settings, migrated, fromVersion } = migrateSettings({
+        compactHeadroomTokens: 65536,
+        speculativeHeadroomTokens: 131072,
+        retainVerbatimRatio: 0.4,
+        pruneHeadChars: 2048,
+      });
       assert.equal(migrated, true);
-      assert.equal(settings.retainVerbatimRatio, 0.4);
-      assert.equal(settings.compactHeadroomTokens, DEFAULTS.compactHeadroomTokens);
+      assert.equal(fromVersion, 'v2');
+      assert.equal(settings.triggerPercent, DEFAULTS.triggerPercent);
+      assert.equal(settings.targetPercent, DEFAULTS.targetPercent);
+      assert.equal(settings.pruneZonePercent, DEFAULTS.pruneZonePercent);
+      assert.equal(settings.summarizePercent, DEFAULTS.summarizePercent);
+      assert.equal(settings.pruneHeadChars, 2048);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

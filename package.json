@@ -1,8 +1,8 @@
 {
   "name": "dsh-context-manager",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "type": "module",
-  "description": "Headroom-based two-step prune-then-compact engine with protected verbatim tail and speculative pre-compaction for DeepSeek Harness.",
+  "description": "KISS 3-tier staged prune-then-summarize context manager with warm-KV ordering, protected verbatim tail, and speculative pre-compaction for DeepSeek Harness.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -48,7 +48,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings-models"
+        "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
   }
